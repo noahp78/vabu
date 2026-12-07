@@ -585,24 +585,12 @@ function inPage(origin, key, markTitle, operation, arg, y, animate = true, findT
     }
     const verified = find?.verify();
     if (verified && !verified.ok) return verified;
+    const { hit, x, y: clientY } = preview;
+    if (hit.closest('iframe,frame,embed,object,fencedframe,portal,input[type=file]')
+      || hit.closest('label')?.control?.matches('input[type=file]')) {
+      return fail('Frame input and file pickers are not supported');
+    }
     if (background) {
-      const { hit, x, y: clientY } = preview;
-      const blocked = 'iframe,frame,embed,object,fencedframe,portal,[inert],[aria-disabled="true" i],:disabled,input[type=file]';
-      const labelControl = hit.closest('label')?.control;
-      const control = labelControl ?? hit.closest('input,button,textarea');
-      if (hit.closest(blocked) || (labelControl && !labelControl.contains(hit)) || control?.closest(blocked)
-        || (control?.form && ['submit', 'reset', 'image'].includes(control.type))) {
-        return fail('This control cannot be clicked in the background');
-      }
-      const anchor = hit.closest('a,area');
-      if (anchor) {
-        const target = anchor.getAttribute('target') || document.querySelector('base[target]')?.getAttribute('target') || '';
-        const href = anchor.getAttribute('href');
-        const url = href === null ? null : new URL(href, document.baseURI);
-        if (anchor.namespaceURI !== 'http://www.w3.org/1999/xhtml' || anchor.hasAttribute('download') || anchor.hasAttribute('ping')
-          || !['', '_self'].includes(target.toLowerCase()) || (url && (!/^https?:$/.test(url.protocol)
-            || url.origin !== origin || url.username || url.password))) return fail('This link cannot be clicked in the background');
-      }
       const receipt = {};
       state.clickReceived = false;
       state.clickAttempt = receipt;
@@ -756,9 +744,7 @@ async function scroll(connection, s, dy, ref) {
     const { active } = await checkedTab(s);
     assertCurrent();
     if (!active) {
-      requireOwnedSelection(connection, s);
-      const scope = ownedDocumentScope(connection, s);
-      scope.parent.url = (await chrome.tabs.get(s.id)).url;
+      const scope = await backgroundInputScope(connection, s);
       if ((await scope.verify()).active !== false) throw new Error('Scroll cancelled: tab activation changed');
       const value = await inject(interactionInPage, s.overlayKey, 'apply', {
         kind: 'wheel', dx: 0, dy, start: ref ? { ref } : null,
@@ -794,9 +780,7 @@ async function click(connection, s, target, y, wasActive, documentId = s.documen
   if (!documentId || s.documentId !== documentId) throw new Error('Click cancelled: selected document changed');
   let scope;
   if (!wasActive) {
-    requireOwnedSelection(connection, s);
-    scope = ownedDocumentScope(connection, s);
-    scope.parent.url = (await chrome.tabs.get(s.id)).url;
+    scope = await backgroundInputScope(connection, s);
     if ((await scope.verify()).active !== false) throw new Error('Click cancelled: tab activation changed');
   }
   const point = findTicket
@@ -930,14 +914,24 @@ function requireOwnedSelection(connection, s = session) {
   return s;
 }
 
+async function backgroundInputScope(connection, s) {
+  const scope = selectedDocumentScope(s, () => bridge === connection && session === s && s.ready);
+  scope.parent.url = s.userDocument?.url ?? (await chrome.tabs.get(s.id)).url;
+  return scope;
+}
+
 function ownedDocumentScope(connection, s) {
+  return selectedDocumentScope(s, () => isOwnedSelection(connection, s), 'Owned document selection expired; use the tab again');
+}
+
+function selectedDocumentScope(s, isAuthorized, expiredMessage = 'Background input document selection expired; use the tab again') {
   if (!canCheckDocument || !navigation.onHistoryStateUpdated || !navigation.onReferenceFragmentUpdated
     || !navigation.onErrorOccurred) throw new Error('Chrome document verification APIs are required');
   const parent = { id: s.id, origin: s.origin, documentId: s.documentId };
   const version = s.ownedDocumentVersion;
   const assertCurrent = () => {
-    if (!isOwnedSelection(connection, s) || s.ownedDocumentVersion !== version || s.documentId !== parent.documentId) {
-      throw new Error('Owned document selection expired; use the tab again');
+    if (!isAuthorized() || !parent.documentId || s.ownedDocumentVersion !== version || s.documentId !== parent.documentId) {
+      throw new Error(expiredMessage);
     }
   };
   const verify = async () => {

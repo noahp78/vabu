@@ -25,7 +25,7 @@ async function until(check) {
   assert.fail('Timed out waiting for Chromium fixture');
 }
 
-test('isolated Chromium: owned scroll, capture, dialogs, computed styles, eval under page CSP, and feedback recall', {
+test('isolated Chromium: click parity, scroll, capture, dialogs, styles, eval under CSP, and feedback recall', {
   skip: !chromium || process.platform !== 'linux', timeout: 30000,
 }, async (t) => {
   const dir = await mkdtemp(join(tmpdir(), 'vabu-chrome-'));
@@ -42,12 +42,26 @@ test('isolated Chromium: owned scroll, capture, dialogs, computed styles, eval u
   const orders = [];
   const scrollSteps = [];
   let scrollState, foregroundWheel;
+  const submissions = [];
   const titles = [];
   const server = createServer((req, res) => {
     if (req.url === '/next') { polling = true; res.end(next); next = ''; }
     else if (req.url.startsWith('/result/')) { result = req.url; res.end(); }
     else if (req.url.startsWith('/scroll-step/')) { scrollSteps.push(req.url.slice('/scroll-step/'.length)); res.end(); }
     else if (req.url.startsWith('/foreground-wheel/')) { foregroundWheel = req.url.split('/').slice(2); res.end(); }
+    else if (req.url.startsWith('/submit/')) { submissions.push(req.url.split('/').slice(2)); res.end(); }
+    else if (req.url === '/click') {
+      res.setHeader('Content-Type', 'text/html');
+      res.end(`<!doctype html><title>Click fixture</title><form><button>Submit fixture</button></form><script>
+        const button = document.querySelector('button');
+        let trusted;
+        button.addEventListener('click', e => { trusted = e.isTrusted; });
+        button.form.addEventListener('submit', e => {
+          e.preventDefault();
+          fetch('/submit/' + trusted + '/' + document.hidden);
+        });
+      </script>`);
+    }
     else if (req.url === '/foreground') {
       res.setHeader('Content-Type', 'text/html');
       res.end(`<!doctype html><title>Foreground scroll fixture</title><div style="height: 250vh"></div><script>
@@ -340,6 +354,19 @@ test('isolated Chromium: owned scroll, capture, dialogs, computed styles, eval u
     assert.equal(await scoped('scroll', '100'), true);
     assert.deepEqual(await until(() => foregroundWheel), ['100', 'true', 'false']);
     assert.deepEqual(scrollSteps, ['page-start', 'page-end', 'mouseMoved-start', 'mouseMoved-end', 'mouseWheel-start', 'mouseWheel-end']);
+
+    const clickTab = await scoped('open', url + 'click');
+    assert.equal(clickTab.active, false);
+    await until(() => scoped('use', String(clickTab.tab)).catch(() => null));
+    const submitRef = await until(() => scoped('snapshot').then(({ controls }) =>
+      controls.find(({ name }) => name === 'Submit fixture')?.ref).catch(() => null));
+    assert.equal((await scoped('click', submitRef)).trusted, true);
+    assert.deepEqual(await until(() => submissions[0]), ['true', 'true']);
+    assert.equal((await scoped('tabs')).find(t => t.tab === clickTab.tab).active, false);
+    assert.equal((await scoped('tabs')).find(t => t.tab === foreground.tab).active, true);
+    assert.equal((await scoped('tab-show', String(clickTab.tab))).active, true);
+    assert.equal((await scoped('click', submitRef)).dispatched, true);
+    assert.deepEqual(await until(() => submissions[1]), ['true', 'false']);
     browser.kill();
     await browserEnded;
   } finally {

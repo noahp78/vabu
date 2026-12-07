@@ -155,16 +155,19 @@ export function interactionInPage(origin, overlayKey, phase, payload, background
     const link = element.closest('a, area');
     const form = control?.form;
     const base = document.querySelector('base[target]')?.getAttribute('target');
-    const linkTarget = (link?.getAttribute('target') ?? base ?? '').toLowerCase();
-    const formTarget = (control?.getAttribute('formtarget') ?? form?.getAttribute('target') ?? base ?? '').toLowerCase();
+    const linkTarget = link?.getAttribute('target') ?? base ?? '';
+    const download = link?.getAttribute('download');
+    const formTarget = control?.getAttribute('formtarget') ?? form?.getAttribute('target') ?? base ?? '';
     const href = link?.hasAttribute('href') ? new URL(link.getAttribute('href'), document.baseURI).href : null;
     const actionAttr = control?.getAttribute('formaction') ?? form?.getAttribute('action');
     const action = form ? new URL(actionAttr || location.href, document.baseURI).href : null;
-    if ((link && (link.hasAttribute('download') || !['', '_self'].includes(linkTarget) || (href && !/^https?:/i.test(href)))) ||
-        (form && ['submit', 'image'].includes(control.type) && (!['', '_self'].includes(formTarget) || !/^https?:/i.test(action)))) {
-      throw new Error('Unsupported link or form destination');
+    // Leave tab creation, downloads, and user-activation requirements to the browser.
+    // Non-web schemes can execute code or hand off to browser/OS UI outside this document.
+    if ((href && !/^https?:/i.test(href)) ||
+        (form && ['submit', 'image'].includes(control.type) && !/^https?:/i.test(action))) {
+      throw new Error('Only HTTP(S) link and form destinations are supported');
     }
-    return [element, label, control, control?.type, link, href, linkTarget, form, action, formTarget,
+    return [element, label, control, control?.type, link, href, linkTarget, download, form, action, formTarget,
       control?.getAttribute('formmethod'), control?.getAttribute('formenctype'), form?.getAttribute('method'), form?.getAttribute('enctype')];
   };
   const checkedHit = (saved) => {

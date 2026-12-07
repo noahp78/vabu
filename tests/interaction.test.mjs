@@ -109,6 +109,33 @@ test('abort after navigation, changed hit, same-node href change, or iframe over
   assert.equal(log.length, 0);
 });
 
+test('synthetic clicks leave HTTP(S) downloads and browsing targets to the browser', async (t) => {
+  const { ctx, doc, element, log } = fixture(t);
+  const download = Object.assign(element('a'), { href: '/file', download: '' });
+  const link = Object.assign(element('a'), { href: 'https://other.example/', target: '_blank' });
+  const submit = Object.assign(element('button', 'submit'), {
+    form: Object.assign(element('form'), { action: '/submit', target: 'Result' }),
+  });
+  const click = () => commands['mouse-click'](['left', '-', '10', '10'], ctx);
+  for (const hidden of [false, true]) {
+    doc.hidden = hidden;
+    for (const target of [download, link, submit]) {
+      doc.elementFromPoint = () => target;
+      await click();
+      assert.deepEqual(log.splice(0).filter(({ event }) => event.type === 'click').map(item => item.target), [target]);
+    }
+  }
+  doc.elementFromPoint = () => download;
+  ctx.waitForCursor = async () => { delete download.download; };
+  await assert.rejects(click(), /Target changed/);
+  doc.elementFromPoint = () => link;
+  ctx.waitForCursor = async () => { link.target = 'Other'; };
+  await assert.rejects(click(), /Target changed/);
+  link.href = 'javascript:void(0)';
+  await assert.rejects(click(), /Only HTTP\(S\)/);
+  assert.deepEqual(log, []);
+});
+
 test('a replacement snapshot invalidates a pending reference even when it contains the same control', async (t) => {
   const { ctx, state, log } = fixture(t);
   ctx.waitForCursor = async () => { state.targets = [...state.targets]; };
