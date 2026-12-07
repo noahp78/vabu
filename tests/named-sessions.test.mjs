@@ -226,6 +226,25 @@ test('named sessions group their own tabs and reject commands targeting another 
     try {
       assert.match(await run('use', String(first.tab)), /Approval required/);
       assert.match(await run('use', String(sibling.tab)), /Approval required/);
+      assert.deepEqual(mouseEvents, []);
+      const popup = { name: 'tab-approval', sender: { id: 'fixture-extension', url: 'popup' },
+        onDisconnect: event(), onMessage: event(), postMessage(message) { this.reply = message; } };
+      chrome.runtime.id = popup.sender.id;
+      chrome.runtime.onConnect.fire(popup);
+      assert.equal(popup.reply.state, 'pending');
+      await popup.onMessage.fire({ token: popup.reply.request.token, decision: 'allow' });
+      assert.equal(popup.reply.state, 'allowed');
+      try {
+        assert.equal((await run('use', String(sibling.tab))).active, false);
+        assert.deepEqual(await run('click', '@r1'), { x: 10, y: 10, dispatched: true, trusted: true });
+        assert.deepEqual(mouseEvents.splice(0), ['mousePressed', 'mouseReleased']);
+        assert.equal(await run('scroll', '20', '@r1'), true);
+        assert.deepEqual(mouseEvents, []);
+        assert.equal(tabs.get(sibling.tab).active, false);
+        assert.equal(tabs.get(second.tab).active, true);
+      } finally {
+        popup.onDisconnect.fire();
+      }
     } finally {
       await run('release');
     }
