@@ -15,7 +15,7 @@ import { captureOwnedViewport } from './owned-capture.mjs';
 import { captureOptions, captureResponse } from '../shared/capture-jpeg.mjs';
 import { createOwnedDialog } from './owned-dialog.mjs';
 import { feedbackCount, handleFeedback, invalidateFeedback, listFeedback, takeFeedback } from '../shared/feedback.mjs';
-import { forgetWorkspaceWindow, manageOwnedTab, openBackgroundTab, watchManagedGroup } from '../shared/tab-lifecycle.mjs';
+import { forgetWorkspaceWindow, listWindowSessions, manageOwnedTab, openBackgroundTab, setPreferredWindow, watchManagedGroup, windowPreferenceStatus } from '../shared/tab-lifecycle.mjs';
 import { browserInstructions } from '../shared/browser-instructions.mjs';
 import { createEvalApproval } from '../shared/eval.mjs';
 import { navigationTiming } from '../shared/navigation-timing.mjs';
@@ -188,7 +188,7 @@ function startBridge(socketOverride) {
   const socketName = socketOverride ?? defaultSocketName;
   const port = chrome.runtime.connectNative('local.vabu');
   const { promise: ready, resolve, reject } = Promise.withResolvers();
-  const connection = bridge = { port, socketName, socketOverride, ready, reject, online: false, busy: false, sessionState: createSessionState(), workspaces: new Map(), groups: new Map(), ownedTabs: new Set() };
+  const connection = bridge = { port, socketName, socketOverride, ready, reject, online: false, busy: false, sessionState: createSessionState(), workspaces: new Map(), groups: new Map(), ownedTabs: new Set(), windowPreferenceBridgeId: crypto.randomUUID() };
   port.onDisconnect.addListener(() => {
     void stopBridge(connection, chrome.runtime.lastError?.message || 'Native host disconnected');
   });
@@ -249,6 +249,7 @@ async function changeBridge(action, socketOverride) {
       const saved = bridge ? bridge.socketOverride : await storedSocketName();
       const socketOverride = validSocketName(saved) ? saved : null;
       return { browser: 'chrome', connected: bridge?.online === true, starting: !!bridge && !bridge.online,
+        autostart: (await chrome.storage.local.get('bridgeAutostart')).bridgeAutostart !== false,
         socketName: bridge?.socketName ?? socketOverride ?? defaultSocketName, socketOverride,
         bridgeError: bridgeError ?? (saved === socketOverride ? undefined : invalidSavedSocketName) };
     }
@@ -258,6 +259,13 @@ async function changeBridge(action, socketOverride) {
       await chrome.storage.local.set({ bridgeSocketName: socketOverride });
       if (bridgeError) await chrome.action.setBadgeText({ text: '' }).catch(() => {});
       bridgeError = undefined;
+      return;
+    }
+    if (action === 'set-autostart') {
+      if (typeof socketOverride !== 'boolean') throw new Error('Invalid autostart setting');
+      // Enabling takes effect next session, never through this session's status fallback.
+      if (socketOverride) await bridgeStorage.set({ bridgeMode: 'stopped' });
+      await chrome.storage.local.set({ bridgeAutostart: socketOverride });
       return;
     }
     if (action === 'stop') {
@@ -270,7 +278,8 @@ async function changeBridge(action, socketOverride) {
       }
       return;
     }
-    if (action === 'auto' && (bridge || (await bridgeStorage.get('bridgeMode')).bridgeMode !== undefined)) return;
+    if (action === 'auto' && (bridge || (await bridgeStorage.get('bridgeMode')).bridgeMode !== undefined
+      || (await chrome.storage.local.get('bridgeAutostart')).bridgeAutostart === false)) return;
     if (intent !== bridgeIntent) throw new Error('Bridge request superseded');
     await bridgeStorage.set({ bridgeMode: 'attempted' });
     if (intent !== bridgeIntent) throw new Error('Bridge request superseded');
@@ -313,6 +322,16 @@ chrome.runtime.onMessage.addListener((message, sender, reply) => {
     message, sender).then(reply, error => reply({ error: error.message }));
     return true;
   }
+  if (message?.action === 'list-window-sessions') {
+    if (!isToolbarPopup(chrome.runtime, sender)) return false;
+    listWindowSessions(chrome, () => bridge, message).then(reply, error => reply({ error: error.message }));
+    return true;
+  }
+  if (message?.action === 'set-preferred-window') {
+    if (!isToolbarPopup(chrome.runtime, sender)) return false;
+    setPreferredWindow(chrome, () => bridge, message).then(reply, error => reply({ error: error.message }));
+    return true;
+  }
   if (message?.action === 'feedback-list') {
     if (!isToolbarPopup(chrome.runtime, sender)) return false;
     reply(listFeedback(bridge));
@@ -325,12 +344,14 @@ chrome.runtime.onMessage.addListener((message, sender, reply) => {
     result.then(reply, error => reply({ error: error.message }));
     return true;
   }
-  if (sender.url !== popupUrl || !['status', 'start', 'stop', 'set-socket'].includes(message?.action)) return false;
+  if (sender.url !== popupUrl || !['status', 'start', 'stop', 'set-socket', 'set-autostart'].includes(message?.action)) return false;
   const response = message.action === 'status'
     ? tryAutoStart().then(() => changeBridge('status')).then(async status => ({
-      ...status, ...(isToolbarPopup(chrome.runtime, sender) ? { ...await evalApproval.status(), feedbackCount: feedbackCount(bridge) } : {}),
+      ...status, ...(isToolbarPopup(chrome.runtime, sender) ? {
+        ...await evalApproval.status(), feedbackCount: feedbackCount(bridge), windowPreference: windowPreferenceStatus(bridge),
+      } : {}),
     }))
-    : changeBridge(message.action, message.socketOverride);
+    : changeBridge(message.action, message.action === 'set-autostart' ? message.autostart : message.socketOverride);
   response.then((result) => reply(result ?? { ok: true }), (error) => reply({ error: error.message }));
   return true;
 });
@@ -382,6 +403,14 @@ function forgetTab(tabId) {
   if (session?.id === tabId) void detach(session);
 }
 
+// Catch observed transitions even if the original focus/activation is restored
+// before the next browser query. Chrome cannot make these checks atomic with CDP.
+let inputTargetVersion = 0;
+const inputTargetChanged = () => { inputTargetVersion++; };
+chrome.windows?.onFocusChanged?.addListener(inputTargetChanged);
+chrome.tabs.onActivated?.addListener(inputTargetChanged);
+chrome.tabs.onAttached?.addListener(inputTargetChanged);
+chrome.tabs.onDetached?.addListener(inputTargetChanged);
 chrome.windows?.onRemoved?.addListener((id) => forgetWorkspaceWindow(bridge, id));
 chrome.tabs.onRemoved.addListener(forgetTab);
 chrome.tabs.onReplaced?.addListener((_added, removed) => forgetTab(removed));
@@ -437,8 +466,6 @@ async function page(s, operation, ...args) {
   if (operation === 'clear') target.documentIds = [s.documentId];
   else if (session !== s) throw new Error('Tab is no longer authorized');
   else {
-    if (operation === 'confirmClick' || operation === 'clickReceipt') target.documentIds = [args.shift()];
-    if (operation === 'findClick' || operation === 'click') target.documentIds = [args.pop()];
     if (s.userDocument) {
       await checkedTab(s);
       target.documentIds = [s.userDocument.documentId];
@@ -462,7 +489,7 @@ async function page(s, operation, ...args) {
   return injection.result.value;
 }
 
-async function waitForCursor(s, wait = () => page(s, 'waitCursor')) {
+async function waitForCursor(wait) {
   let timer;
   try {
     const visible = await Promise.race([
@@ -564,8 +591,49 @@ function inPage(origin, key, markTitle, operation, arg, y, animate = true, findT
       void Promise.allSettled(animations.map((animation) => animation.finished)).then(() => finish(!document.hidden));
     });
   }
+  // Capture native default-action inputs, not just the visible anchor href. Named
+  // targets can address an unrelated existing browsing context and are refused.
+  const backgroundDestination = (hit) => {
+    const blocked = 'iframe,frame,embed,object,fencedframe,portal,input[type=file]';
+    const label = hit.closest('label');
+    const control = label?.control ?? hit.closest('button,input');
+    // A native hit inside a closed author shadow root is retargeted to the host
+    // even in the composed event path. Refuse elements that can host one.
+    const canHostShadow = element => element?.namespaceURI === 'http://www.w3.org/1999/xhtml'
+      && (element.localName.includes('-') || /^(?:article|aside|blockquote|body|div|footer|h[1-6]|header|main|nav|p|section|span)$/.test(element.localName));
+    if (hit.closest(blocked) || control?.closest(blocked) || hit.closest('svg')
+      || hit.shadowRoot || control?.shadowRoot || canHostShadow(hit) || canHostShadow(control)
+      || (label?.control && !label.contains(hit))) return null;
+    const anchor = hit.closest('a,area');
+    const submitter = control && ((control.localName === 'button' && control.type === 'submit')
+      || (control.localName === 'input' && ['submit', 'image'].includes(control.type))) ? control : null;
+    const form = submitter?.form;
+    if (anchor && (form || anchor.namespaceURI !== 'http://www.w3.org/1999/xhtml' || anchor.hasAttribute('ping'))) return null;
+    const baseTarget = document.querySelector('base[target]')?.getAttribute('target') || '';
+    const target = anchor ? (anchor.getAttribute('target') || baseTarget)
+      : form ? (submitter.getAttribute('formtarget') || form.getAttribute('target') || baseTarget) : '';
+    if (!['', '_self', '_blank'].includes(target.toLowerCase())) return null;
+    const raw = anchor?.getAttribute('href');
+    const destination = anchor && raw !== null ? anchor.href
+      : form ? (submitter.hasAttribute('formaction') ? submitter.formAction : form.action) : null;
+    if (destination !== null) {
+      try {
+        const url = new URL(destination, document.baseURI);
+        if (!/^https?:$/.test(url.protocol) || url.username || url.password) return null;
+      } catch { return null; }
+    }
+    return { anchor, control, form, signature: JSON.stringify({ destination, target, download: anchor?.getAttribute('download'),
+      formMethod: form && (submitter.getAttribute('formmethod') ?? form.method),
+      formEnctype: form && (submitter.getAttribute('formenctype') ?? form.enctype),
+      formNoValidate: form && [form.noValidate, submitter.formNoValidate],
+      controlType: control?.type, base: document.baseURI }) };
+  };
+  const sameDestination = (before, after) => before && after && before.anchor === after.anchor
+    && before.control === after.control && before.form === after.form && before.signature === after.signature;
   if (operation === 'clickReceipt') {
     const received = state.clickReceived;
+    state.clickAbort?.abort();
+    delete state.clickAbort;
     delete state.clickReceived;
     return received ? ok(true) : fail('Click delivery not confirmed at target; inspect before retrying');
   }
@@ -591,13 +659,27 @@ function inPage(origin, key, markTitle, operation, arg, y, animate = true, findT
       return fail('Frame input and file pickers are not supported');
     }
     if (background) {
+      if (!sameDestination(preview.destination, backgroundDestination(hit))) {
+        return fail('Background click destination unsupported or changed; take a new snapshot');
+      }
       const receipt = {};
+      state.clickAbort?.abort();
+      const controller = new AbortController();
+      state.clickAbort = controller;
+      setTimeout(() => controller.abort(), 5000);
       state.clickReceived = false;
       state.clickAttempt = receipt;
-      hit.addEventListener('click', e => {
-        if (state.clickAttempt === receipt && e.isTrusted && e.target === hit && e.button === 0
-          && e.clientX === Math.floor(x) && e.clientY === Math.floor(clientY)) state.clickReceived = true;
-      }, { capture: true, once: true, signal: AbortSignal.timeout(5000) });
+      const checkEvent = e => {
+        if (state.clickAttempt !== receipt || !e.isTrusted || e.button !== 0
+          || e.clientX !== Math.floor(x) || e.clientY !== Math.floor(clientY)) return;
+        const valid = e.target === hit && e.composedPath()[0] === hit
+          && sameDestination(preview.destination, backgroundDestination(hit));
+        if (!valid) e.preventDefault();
+        state.clickReceived = valid;
+      };
+      document.addEventListener('click', checkEvent, { capture: true, signal: controller.signal });
+      // Catch changes made by ordinary target handlers as late as propagation permits.
+      window.addEventListener('click', checkEvent, { signal: controller.signal });
     }
     return ok(true);
   }
@@ -617,11 +699,22 @@ function inPage(origin, key, markTitle, operation, arg, y, animate = true, findT
     });
   }
 
-  if (operation === 'type') {
+  if (operation === 'type' || operation === 'confirmType') {
     const field = document.activeElement;
-    if (field?.isContentEditable || field?.localName === 'textarea'
-      || (field?.localName === 'input' && ['text', 'search', 'url', 'email', 'tel', 'number', 'password'].includes(field.type))) {
-      return ok(true);
+    const editable = field && !field.matches(':disabled,[readonly]') && !field.shadowRoot
+      && (field.isContentEditable || field.localName === 'textarea'
+        || (field.localName === 'input' && ['text', 'search', 'url', 'email', 'tel', 'number', 'password'].includes(field.type)));
+    if (operation === 'type') {
+      delete state.typeRequest;
+      if (editable) {
+        state.typeRequest = { token: arg, field, expires: Date.now() + 3000 };
+        return ok(true);
+      }
+    } else {
+      const request = state.typeRequest;
+      delete state.typeRequest;
+      if (editable && request?.token === arg && request.field === field && field.isConnected && Date.now() < request.expires) return ok(true);
+      return fail('Focused editable changed; use fill or inspect before retrying');
     }
     return fail('Click a text field first; file and other non-text fields are not supported');
   }
@@ -675,7 +768,8 @@ function inPage(origin, key, markTitle, operation, arg, y, animate = true, findT
   if (operation !== 'move' && hit?.matches('iframe, frame, embed, object')) return fail('Frame input is not supported');
   if (operation === 'click') {
     if (!hit || hit.matches('input[type=file]')) return fail('No clickable target, or a file picker');
-    state.preview = { x, y, hit, href: hit.closest('a[href]')?.href, binding, proxy, targets, find };
+    state.preview = { x, y, hit, href: hit.closest('a[href]')?.href, binding, proxy, targets, find,
+      destination: animate === false ? backgroundDestination(hit) : undefined };
   }
 
   state.cursor.firstElementChild.setAttribute('opacity', operation === 'click' ? '1' : '0');
@@ -716,50 +810,25 @@ async function checkedTab(s) {
 }
 
 async function scroll(connection, s, dy, ref) {
-  const documentId = s.documentId;
-  const version = s.ownedDocumentVersion;
   const timeoutError = new Error('Scroll timed out; input may have been applied. Inspect before retrying');
   const deadline = Date.now() + 3000;
   let timer, expired = false;
-  const assertCurrent = () => {
+  const assertWithinDeadline = () => {
     if (expired || Date.now() >= deadline) throw timeoutError;
-    if (bridge !== connection || session !== s || !documentId || s.documentId !== documentId
-      || s.ownedDocumentVersion !== version) throw new Error('Scroll cancelled: selected document changed');
-  };
-  const assertCanScroll = () => {
-    assertCurrent();
-    if (s.modalOpen) throw new Error('Scroll unavailable while a JavaScript dialog is open');
-  };
-  const inject = async (func, ...args) => {
-    assertCanScroll();
-    const [result] = await chrome.scripting.executeScript({
-      target: { tabId: s.id, documentIds: [documentId] }, world: 'ISOLATED', func, args: [s.origin, ...args],
-    });
-    assertCurrent();
-    if (result?.documentId !== documentId || result.frameId !== 0) throw new Error('Selected document changed');
-    if (result.result?.ok !== true) throw new Error(result.result?.error || 'Scroll target is not available');
-    return result.result.value;
   };
   const run = async () => {
-    const { active } = await checkedTab(s);
-    assertCurrent();
-    if (!active) {
-      const scope = await backgroundInputScope(connection, s);
-      if ((await scope.verify()).active !== false) throw new Error('Scroll cancelled: tab activation changed');
-      const value = await inject(interactionInPage, s.overlayKey, 'apply', {
+    const input = await inputScope(connection, s, 'Scroll', assertWithinDeadline);
+    if (input.mode !== 'focused') {
+      const value = await input.inject(interactionInPage, s.overlayKey, 'apply', {
         kind: 'wheel', dx: 0, dy, start: ref ? { ref } : null,
-      }, { href: scope.parent.url, deadline });
-      await scope.verify();
-      assertCurrent();
+      }, { href: input.url, requireHidden: input.mode === 'inactive', deadline });
+      await input.verifyDocument();
       return value;
     }
-    const point = await inject(inPage, s.overlayKey, !s.inManagedGroup, 'scroll', ref ?? null);
-    for (const event of [{ type: 'mouseMoved' }, { type: 'mouseWheel', deltaX: 0, deltaY: dy }]) {
-      if (!(await checkedTab(s)).active) throw new Error('Scroll cancelled: tab activation changed');
-      assertCanScroll();
-      await chrome.debugger.sendCommand({ tabId: s.id }, 'Input.dispatchMouseEvent', { ...point, ...event });
-      assertCurrent();
-    }
+    const point = await input.page('scroll', ref ?? null);
+    await input.mouse({ ...point, type: 'mouseMoved' });
+    await input.mouse({ ...point, type: 'mouseWheel', deltaX: 0, deltaY: dy });
+    input.assertCurrent();
     return true;
   };
   // Chromium does not expose cancellation for issued input or script calls.
@@ -776,40 +845,35 @@ async function scroll(connection, s, dy, ref) {
   }
 }
 
-async function click(connection, s, target, y, wasActive, documentId = s.documentId, findTicket) {
+async function click(connection, s, target, y, documentId = s.documentId, findTicket) {
   if (!documentId || s.documentId !== documentId) throw new Error('Click cancelled: selected document changed');
-  let scope;
-  if (!wasActive) {
-    scope = await backgroundInputScope(connection, s);
-    if ((await scope.verify()).active !== false) throw new Error('Click cancelled: tab activation changed');
+  const input = await inputScope(connection, s, 'Click');
+  if (input.mode === 'unfocused') {
+    throw new Error('Trusted click refused: the selected tab is active in an unfocused Chromium window. '
+      + 'Ask the user to click or focus the window themselves, or explicitly use inspect-click if synthetic input is appropriate');
   }
-  const point = findTicket
-    ? await page(s, 'findClick', target, y, wasActive, findTicket, documentId)
-    : await page(s, 'click', target, y, wasActive, documentId);
-  if (s.documentId !== documentId) throw new Error('Click cancelled: selected document changed');
-  if (scope) {
-    if ((await scope.verify()).active !== false) throw new Error('Click cancelled: tab activation changed');
-    scope.assertCurrent();
-    await page(s, 'confirmClick', documentId, findTicket ?? null, true, scope.parent.url);
-    if ((await scope.verify()).active !== false) throw new Error('Click cancelled: tab activation changed');
-    scope.assertCurrent();
-  } else {
-    await cdp(s, 'Input.dispatchMouseEvent', { ...point, type: 'mouseMoved' });
-    if (!documentId || !await waitForCursor(s) || !(await checkedTab(s)).active) {
-      throw new Error('Click cancelled: selected tab is not visible');
-    }
-    if (s.documentId !== documentId) throw new Error('Click cancelled: selected document changed');
-    const epoch = s.ownedDocumentVersion;
-    await page(s, 'confirmClick', documentId, ...(findTicket ? [findTicket] : []));
-    if (!(await checkedTab(s)).active || s.documentId !== documentId || s.ownedDocumentVersion !== epoch) {
-      throw new Error('Click cancelled: selected tab or document changed');
-    }
+  const focused = input.mode === 'focused';
+  const point = findTicket ? await input.page('findClick', target, y, focused, findTicket)
+    : await input.page('click', target, y, focused);
+  if (focused) {
+    await input.mouse({ ...point, type: 'mouseMoved' });
+    if (!await waitForCursor(() => input.page('waitCursor'))) throw new Error('Click cancelled: selected tab is not visible');
   }
-  await cdp(s, 'Input.dispatchMouseEvent', { ...point, type: 'mousePressed', button: 'left', buttons: 1, clickCount: 1 });
-  await cdp(s, 'Input.dispatchMouseEvent', { ...point, type: 'mouseReleased', button: 'left', clickCount: 1 });
-  if (scope) {
-    scope.assertCurrent();
-    await page(s, 'clickReceipt', documentId);
+  await input.page('confirmClick', findTicket ?? null, !focused, input.url);
+  await input.mouse({ ...point, type: 'mousePressed', button: 'left', buttons: 1, clickCount: 1 });
+  try {
+    await input.mouse({ ...point, type: 'mouseReleased', button: 'left', clickCount: 1 });
+  } catch (error) {
+    // Do not send an unconditional cleanup release: it can activate the window
+    // or click in a different document. The already-issued press may have run.
+    throw new Error(`Click interrupted after mouse press: ${error.message}. Inspect before retrying`);
+  }
+  if (!focused) {
+    try {
+      await input.page('clickReceipt');
+    } catch (error) {
+      throw new Error(`Click dispatched but delivery or navigation could not be confirmed: ${error.message}. Inspect before retrying`);
+    }
     return { ...point, dispatched: true, trusted: true };
   }
   return { ...point, dispatched: true };
@@ -856,7 +920,7 @@ async function runAdapter(connection, verb, args) {
     tabId: s?.id, origin: s?.origin, assertBridge, assertCurrent,
     browser: chrome, sessionState: connection.sessionState,
     releaseSelection: async () => { await assertCurrent(); await detach(s); },
-    waitForCursor: () => waitForCursor(s, async () => unwrap(await inject(inPage, s.overlayKey, !s.inManagedGroup, 'waitCursor'))),
+    waitForCursor: () => waitForCursor(async () => unwrap(await inject(inPage, s.overlayKey, !s.inManagedGroup, 'waitCursor'))),
     page: async (operation, ...params) => {
       if (operation === 'interaction') return unwrap(await inject(interactionInPage, s.overlayKey, ...params));
       if (operation === 'scopedSnapshot') return unwrap(await inject(scopedSnapshotInPage, s.overlayKey, ...params));
@@ -874,12 +938,7 @@ async function runAdapter(connection, verb, args) {
     integrationLayoutMetrics: async () => { await assertCurrent(); return cdp(s, 'Page.getLayoutMetrics'); },
     getElement: async (property, ref) => unwrap(await inject(getElementInPage, s.overlayKey, property, ref)),
     findControl: async (criteria) => unwrap(await inject(scopedSnapshotInPage, s.overlayKey, 'uniqueControl', criteria, null, findTicket)),
-    clickRef: async (ref) => {
-      await assertCurrent();
-      const { active } = await checkedTab(s);
-      await assertCurrent();
-      return click(connection, s, ref, null, active, documentId, findTicket);
-    },
+    clickRef: (ref) => click(connection, s, ref, null, documentId, findTicket),
     observeWait: async (kind, value) => {
       if (kind === 'text') return inject(waitTextInPage, value);
       assertBridge();
@@ -914,17 +973,72 @@ function requireOwnedSelection(connection, s = session) {
   return s;
 }
 
-async function backgroundInputScope(connection, s) {
-  const scope = selectedDocumentScope(s, () => bridge === connection && session === s && s.ready);
-  scope.parent.url = s.userDocument?.url ?? (await chrome.tabs.get(s.id)).url;
-  return scope;
+async function inputScope(connection, s, action, assertBefore = () => {}) {
+  const scope = selectedDocumentScope(s, () => bridge === connection && session === s && s.ready,
+    `${action} cancelled: selected document changed`);
+  const targetVersion = inputTargetVersion;
+  const changedTarget = () => new Error(`${action} cancelled: window focus or tab activation changed`);
+  const assertCurrent = () => {
+    assertBefore();
+    scope.assertCurrent();
+    if (s.modalOpen) throw new Error(`${action} unavailable while a JavaScript dialog is open`);
+  };
+  assertCurrent();
+  const original = await chrome.tabs.get(s.id);
+  const { windowId } = original;
+  const url = scope.parent.url = s.userDocument?.url ?? original.url;
+  const verifyDocument = async () => {
+    assertCurrent();
+    await scope.verify();
+    assertCurrent();
+  };
+  const readMode = async () => {
+    await verifyDocument();
+    // Query the tab's own window, not the last focused window. Get activation
+    // and focus from one browser snapshot, after the document/permission checks.
+    const win = await chrome.windows.get(windowId, { populate: true });
+    const tab = win.tabs?.find(({ id }) => id === s.id);
+    assertCurrent();
+    if (targetVersion !== inputTargetVersion) throw changedTarget();
+    if (!tab || win.id !== windowId || tab.windowId !== windowId || tab.pendingUrl || tab.discarded
+      || tab.status !== 'complete' || tab.url !== url) {
+      throw new Error(`${action} cancelled: selected tab or document changed`);
+    }
+    if (typeof tab.active !== 'boolean' || typeof win.focused !== 'boolean') {
+      throw new Error(`${action} cancelled: Chromium could not verify tab activation and window focus`);
+    }
+    return !tab.active ? 'inactive' : win.focused ? 'focused' : 'unfocused';
+  };
+  const mode = await readMode();
+  const inject = async (func, ...args) => {
+    assertCurrent();
+    const [result] = await chrome.scripting.executeScript({
+      target: { tabId: s.id, documentIds: [scope.parent.documentId] }, world: 'ISOLATED', func, args: [s.origin, ...args],
+    });
+    assertCurrent();
+    if (result?.documentId !== scope.parent.documentId || result.frameId !== 0) throw new Error('Selected document changed');
+    if (result.result?.ok !== true) throw new Error(result.result?.error || `${action} target is not available`);
+    return result.result.value;
+  };
+  const send = async (method, params, beforeDispatch) => {
+    if (mode === 'unfocused' || await readMode() !== mode) throw changedTarget();
+    if (beforeDispatch) await beforeDispatch();
+    assertCurrent();
+    if (targetVersion !== inputTargetVersion) throw changedTarget();
+    return chrome.debugger.sendCommand({ tabId: s.id }, method, params);
+  };
+  return { mode, url, inject, verifyDocument, assertCurrent,
+    page: (...args) => inject(inPage, s.overlayKey, !s.inManagedGroup, ...args),
+    mouse: params => send('Input.dispatchMouseEvent', params),
+    type: (text, token) => send('Input.insertText', { text }, () => inject(inPage, s.overlayKey, !s.inManagedGroup, 'confirmType', token)),
+  };
 }
 
 function ownedDocumentScope(connection, s) {
   return selectedDocumentScope(s, () => isOwnedSelection(connection, s), 'Owned document selection expired; use the tab again');
 }
 
-function selectedDocumentScope(s, isAuthorized, expiredMessage = 'Background input document selection expired; use the tab again') {
+function selectedDocumentScope(s, isAuthorized, expiredMessage) {
   if (!canCheckDocument || !navigation.onHistoryStateUpdated || !navigation.onReferenceFragmentUpdated
     || !navigation.onErrorOccurred) throw new Error('Chrome document verification APIs are required');
   const parent = { id: s.id, origin: s.origin, documentId: s.documentId };
@@ -1222,7 +1336,7 @@ async function command(connection, args, setBeforeReply) {
     const name = a.trim();
     if (!name || name.length > 60 || /[\p{Cc}\p{Cf}]/u.test(name)) throw new Error('Supply a session name of 1–60 characters');
     const sessionId = crypto.randomUUID();
-    workspaces.set(sessionId, { name, groups: new Map(), tabs: new Set() });
+    workspaces.set(sessionId, { name, groups: new Map(), tabs: new Set(), windowId: connection.preferredWindowId });
     return { sessionId, name };
   }
   if (!scoped && verb === 'session-list' && count === 0) {
@@ -1258,7 +1372,7 @@ async function command(connection, args, setBeforeReply) {
   if (verb === 'open' && count === 1) {
     const url = webUrl(a);
     if (!await hasHostAccess(chrome.permissions, url)) throw new Error('Chrome has not granted access to this site');
-    const tab = await openBackgroundTab(chrome, workspace ?? connection, url, assertBridge, 'Chromium');
+    const tab = await openBackgroundTab(chrome, connection, workspace ?? connection, url, assertBridge, 'Chromium');
     assertBridge();
     connection.ownedTabs.add(tab.id);
     workspace?.tabs.add(tab.id);
@@ -1363,20 +1477,34 @@ async function command(connection, args, setBeforeReply) {
   if (verb === 'scroll' && integer(a) && (count === 1 || (count === 2 && ref(b)))) {
     return scroll(connection, s, Number(a), b);
   }
-  const { active: wasActive } = await checkedTab(s);
-  if (verb === 'snapshot' && count === 0) return page(s, verb);
+  if (verb === 'snapshot' && count === 0) {
+    await checkedTab(s);
+    return page(s, verb);
+  }
   if (verb === 'type' && count === 1 && a.length > 0 && a.length <= 4000) {
-    await page(s, verb);
-    await cdp(s, 'Input.insertText', { text: a });
+    const input = await inputScope(connection, s, 'Type');
+    // CDP InsertText explicitly focuses the render widget before committing IME text.
+    if (input.mode !== 'focused') {
+      throw new Error('Chromium type requires the active tab in a focused window. Use fill or insert-text if page-local input is appropriate, or ask the user to type');
+    }
+    const token = crypto.randomUUID();
+    await input.page(verb, token);
+    await input.type(a, token);
     return true;
   }
   if ((verb === 'move' || verb === 'click') && count === 2 && integer(a) && integer(b)
     || (verb === 'hover' || verb === 'click') && count === 1 && ref(a)) {
     const target = count === 1 ? a : Number(a);
     const y = count === 1 ? null : Number(b);
-    if (verb === 'click') return click(connection, s, target, y, wasActive);
-    const point = await page(s, verb, target, y, Boolean(wasActive));
-    await cdp(s, 'Input.dispatchMouseEvent', { ...point, type: 'mouseMoved' });
+    if (verb === 'click') return click(connection, s, target, y);
+    const input = await inputScope(connection, s, verb === 'move' ? 'Move' : 'Hover');
+    if (input.mode !== 'focused') {
+      return input.inject(interactionInPage, s.overlayKey, 'apply', {
+        kind: 'move', start: count === 1 ? { ref: target } : { x: target, y },
+      });
+    }
+    const point = await input.page(verb, target, y);
+    await input.mouse({ ...point, type: 'mouseMoved' });
     return point;
   }
   throw new Error('Invalid command arguments; see vabu help');

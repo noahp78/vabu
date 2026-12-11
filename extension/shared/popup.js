@@ -1,6 +1,7 @@
 import { defaultSocketNames, socketNameError, validSocketName } from './socket-name.mjs';
 
-const runtime = (globalThis.browser ?? globalThis.chrome).runtime;
+const api = globalThis.browser ?? globalThis.chrome;
+const { runtime } = api;
 const homeView = document.querySelector('#home-view');
 const settingsView = document.querySelector('#settings-view');
 const settingsToggle = document.querySelector('#settings-toggle');
@@ -23,10 +24,21 @@ const cliCommand = document.querySelector('#cli-command');
 const copySocket = document.querySelector('#copy-socket');
 const copyCli = document.querySelector('#copy-cli');
 const copyStatus = document.querySelector('#copy-status');
+const autostart = document.querySelector('#autostart');
+const autostartStatus = document.querySelector('#autostart-status');
 const socketForm = document.querySelector('#socket-form');
 const socketInput = document.querySelector('#socket');
 const socketStatus = document.querySelector('#socket-status');
 const socketSave = document.querySelector('#socket-save');
+const preferWindow = document.querySelector('#prefer-window');
+const automaticWindow = document.querySelector('#automatic-window');
+const sessionWindowState = document.querySelector('#session-window-state');
+const sessionWindowStatus = document.querySelector('#session-window-status');
+const windowSessions = document.querySelector('#window-sessions');
+const windowSessionsState = document.querySelector('#window-sessions-state');
+const windowSessionsStatus = document.querySelector('#window-sessions-status');
+let sessionsKey;
+let thisWindowId;
 const feedback = document.querySelector('#feedback');
 const feedbackStatus = document.querySelector('#feedback-status');
 const feedbackInbox = document.querySelector('#feedback-inbox');
@@ -65,6 +77,14 @@ async function send(message) {
 
 function controls() {
   bridge.disabled = busy || !current;
+  autostart.disabled = busy || !current;
+  const preference = current?.connected && current.windowPreference;
+  preferWindow.disabled = busy || !preference || thisWindowId === undefined || preference.windowId === thisWindowId;
+  automaticWindow.disabled = busy || !preference || preference.windowId === null;
+  sessionWindowState.textContent = !preference ? 'Start the bridge to choose a window.'
+    : preference.windowId === null ? 'Using automatic window selection.'
+    : preference.windowId === thisWindowId ? 'New sessions prefer this window.'
+    : 'New sessions prefer another window.';
   feedback.disabled = busy || feedbackBusy || !current?.connected;
   recall.disabled = feedback.disabled || !inboxCount;
   bridgeSocket.disabled = busy || bridgeSocket.hidden;
@@ -84,25 +104,44 @@ async function update(message) {
   let saved = false;
   let evalSaved = false;
   if (message) {
-    if (message.action === 'set-eval-mode') evalSettingsStatus.textContent = '';
+    if (message.action === 'set-preferred-window') sessionWindowStatus.textContent = '';
+    else if (message.action === 'set-autostart') autostartStatus.textContent = '';
+    else if (message.action === 'set-eval-mode') evalSettingsStatus.textContent = '';
     else {
       bridgeActionError = undefined;
       socketStatus.textContent = '';
     }
     try {
-      await send(message);
+      if (message.action === 'set-preferred-window' && message.windowId !== null) {
+        const windowId = await popupWindowId();
+        if (windowId === undefined) throw new Error('Open the VABU popup in a normal, non-private browser window');
+        await send({ ...message, windowId });
+      } else await send(message);
       saved = message.action === 'set-socket';
       evalSaved = message.action === 'set-eval-mode';
     } catch (error) {
-      if (message.action === 'set-socket') socketStatus.textContent = error.message;
+      if (message.action === 'set-preferred-window') sessionWindowStatus.textContent = error.message;
+      else if (message.action === 'set-autostart') autostartStatus.textContent = error.message;
+      else if (message.action === 'set-socket') socketStatus.textContent = error.message;
       else if (message.action === 'set-eval-mode') evalSettingsStatus.textContent = error.message;
       else bridgeActionError = error.message;
     }
   }
   try {
     const result = await send({ action: 'status' });
+    const windowId = result.connected && result.windowPreference ? await popupWindowId() : undefined;
+    let sessions = [];
+    let sessionsError;
+    if (windowId !== undefined) {
+      try {
+        ({ sessions } = await send({ action: 'list-window-sessions', bridgeId: result.windowPreference.bridgeId, windowId }));
+      } catch (error) { sessionsError = error.message; }
+    }
     if (request !== revision) return;
+    thisWindowId = windowId;
+    renderWindowSessions(sessions, result.connected ? windowId === undefined ? 'Open in a normal, non-private window.' : sessionsError : 'Start the bridge to see sessions.', result.socketName);
     current = result;
+    autostart.checked = current.autostart !== false;
     const { connected, starting, browser, socketName, socketOverride, bridgeError } = current;
     showEvalApproval(connected ? current.evalApproval : undefined);
     if (current.evalMode) {
@@ -127,6 +166,7 @@ async function update(message) {
   } catch (error) {
     if (request !== revision) return;
     current = undefined;
+    renderWindowSessions([], 'Sessions unavailable.');
     showEvalApproval();
     updateFeedbackCount(0);
     effectiveSocket.textContent = 'Unavailable';
@@ -140,6 +180,55 @@ async function update(message) {
       timer = setTimeout(() => void update(), 1500);
     }
   }
+}
+
+function renderWindowSessions(sessions, message, socketName) {
+  const key = JSON.stringify([sessions, message, socketName]);
+  if (key === sessionsKey) return;
+  sessionsKey = key;
+  windowSessions.replaceChildren();
+  windowSessionsStatus.textContent = '';
+  windowSessionsState.textContent = message || (sessions.length ? '' : 'No named sessions assigned to this window.');
+  for (const { name, sessionId } of sessions) {
+    const item = document.createElement('li');
+    const label = document.createElement('span');
+    const button = document.createElement('button');
+    label.textContent = name;
+    button.type = 'button';
+    button.title = 'Copy for agent';
+    button.setAttribute('aria-label', `Copy for agent: ${name}`);
+    const svgNS = 'http://www.w3.org/2000/svg';
+    const icon = document.createElementNS(svgNS, 'svg');
+    const path = document.createElementNS(svgNS, 'path');
+    icon.setAttribute('viewBox', '0 0 24 24');
+    icon.setAttribute('aria-hidden', 'true');
+    path.setAttribute('d', 'M8 16H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v3M10 8h9a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2h-9a2 2 0 0 1-2-2v-9a2 2 0 0 1 2-2Z');
+    icon.append(path);
+    button.append(icon);
+    button.addEventListener('click', async event => {
+      if (!event.isTrusted || homeView.hidden) return;
+      try {
+        await navigator.clipboard.writeText(`vabu --socket ${socketName} --session ${sessionId}`);
+        windowSessionsStatus.textContent = 'Session invocation copied.';
+      } catch { windowSessionsStatus.textContent = 'Could not copy session invocation.'; }
+    });
+    item.append(label, button);
+    windowSessions.append(item);
+  }
+}
+
+async function popupWindowId() {
+  // Resolve the popup's own window, not the background's last focused window.
+  const window = await api.windows.getCurrent().catch(() => null);
+  if (window?.type === 'normal' && !window.incognito && Number.isInteger(window.id) && window.id >= 0) return window.id;
+}
+
+for (const [button, useAutomatic] of [[preferWindow, false], [automaticWindow, true]]) {
+  button.addEventListener('click', event => {
+    if (!event.isTrusted || homeView.hidden || button.disabled) return;
+    void update({ action: 'set-preferred-window', bridgeId: current.windowPreference.bridgeId,
+      windowId: useAutomatic ? null : thisWindowId });
+  });
 }
 
 function updateFeedbackCount(count) {
@@ -250,6 +339,10 @@ for (const [button, value, label, resultStatus, confirmation = ''] of [
     }
   });
 }
+
+autostart.addEventListener('change', () => {
+  if (current && !busy) void update({ action: 'set-autostart', autostart: autostart.checked });
+});
 
 bridge.addEventListener('click', () => {
   if (current) void update({ action: current.connected || current.starting ? 'stop' : 'start' });

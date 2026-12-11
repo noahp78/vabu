@@ -9,7 +9,7 @@ import { commands as wait } from '../shared/wait.mjs';
 import { commands as get } from '../shared/get-element.mjs';
 import { captureOptions, captureResponse, validateCapture } from '../shared/capture-jpeg.mjs';
 import { feedbackCount, handleFeedback, invalidateFeedback, listFeedback, takeFeedback } from '../shared/feedback.mjs';
-import { forgetWorkspaceWindow, manageOwnedTab, openBackgroundTab, watchManagedGroup } from '../shared/tab-lifecycle.mjs';
+import { forgetWorkspaceWindow, listWindowSessions, manageOwnedTab, openBackgroundTab, setPreferredWindow, watchManagedGroup, windowPreferenceStatus } from '../shared/tab-lifecycle.mjs';
 import { browserInstructions } from '../shared/browser-instructions.mjs';
 import { createEvalApproval } from '../shared/eval.mjs';
 import { navigationTiming } from '../shared/navigation-timing.mjs';
@@ -20,6 +20,7 @@ const channel = 'vabu-selected-document';
 let bridge;
 let bridgeError;
 let bridgeTransition = Promise.resolve();
+let bridgeIntent = 0;
 let selected;
 const evalApproval = createEvalApproval(browser);
 const managedGroup = watchManagedGroup(browser);
@@ -49,7 +50,7 @@ function start(socketOverride) {
   const port = browser.runtime.connectNative('local.vabu');
   const { promise: ready, resolve, reject } = Promise.withResolvers();
   const connection = bridge = { port, socketName, socketOverride, ready, reject, online: false, busy: false,
-    workspaces: new Map(), groups: new Map(), ownedTabs: new Set() };
+    workspaces: new Map(), groups: new Map(), ownedTabs: new Set(), windowPreferenceBridgeId: crypto.randomUUID() };
   port.onDisconnect.addListener(() => stop(connection, port.error?.message || 'Native host disconnected'));
   port.onMessage.addListener(async (msg) => {
     if (bridge !== connection) return;
@@ -89,6 +90,72 @@ async function storedSocketName() {
   return (await browser.storage.local.get('bridgeSocketName')).bridgeSocketName ?? null;
 }
 
+async function changeBridge(action, value) {
+  const intent = ['start', 'stop'].includes(action) ? ++bridgeIntent : bridgeIntent;
+  const transition = bridgeTransition.then(async () => {
+    if (action === 'status') {
+      const saved = bridge ? bridge.socketOverride : await storedSocketName();
+      const socketOverride = validSocketName(saved) ? saved : null;
+      return { browser: 'firefox', connected: bridge?.online === true, starting: !!bridge && !bridge.online,
+        autostart: (await browser.storage.local.get('bridgeAutostart')).bridgeAutostart !== false,
+        socketName: bridge?.socketName ?? socketOverride ?? defaultSocketName, socketOverride,
+        bridgeError: bridgeError ?? (saved === socketOverride ? undefined : invalidSavedSocketName) };
+    }
+    if (action === 'set-socket') {
+      if (bridge) throw new Error('Stop the local bridge before changing its socket name');
+      if (value !== null && !validSocketName(value)) throw new Error(socketNameError);
+      await browser.storage.local.set({ bridgeSocketName: value });
+      if (bridgeError) void browser.action.setBadgeText({ text: '' }).catch(() => {});
+      bridgeError = undefined;
+      return;
+    }
+    if (action === 'set-autostart') {
+      if (typeof value !== 'boolean') throw new Error('Invalid autostart setting');
+      if (value) await browser.storage.session.set({ bridgeMode: 'stopped' });
+      await browser.storage.local.set({ bridgeAutostart: value });
+      return;
+    }
+    if (action === 'stop') {
+      try {
+        if (bridge) stop(bridge);
+        else if (bridgeError) void browser.action.setBadgeText({ text: '' }).catch(() => {});
+        bridgeError = undefined;
+      } finally {
+        await browser.storage.session.set({ bridgeMode: 'stopped' });
+      }
+      return;
+    }
+    if (action === 'auto' && (bridge || (await browser.storage.session.get('bridgeMode')).bridgeMode !== undefined
+      || (await browser.storage.local.get('bridgeAutostart')).bridgeAutostart === false)) return;
+    if (intent !== bridgeIntent) throw new Error('Bridge request superseded');
+    await browser.storage.session.set({ bridgeMode: 'attempted' });
+    if (intent !== bridgeIntent) throw new Error('Bridge request superseded');
+    if (bridge) return { ready: bridge.ready };
+    try {
+      const saved = await storedSocketName();
+      if (saved !== null && !validSocketName(saved)) throw new Error(invalidSavedSocketName);
+      if (intent !== bridgeIntent) throw new Error('Bridge request superseded');
+      bridgeError = undefined;
+      const ready = start(saved);
+      if (action === 'auto') void ready.catch(() => {});
+      else return { ready };
+    } catch (error) {
+      bridgeError = error.message;
+      throw error;
+    }
+  });
+  bridgeTransition = transition.catch(() => {});
+  const result = await transition;
+  return result?.ready ?? result;
+}
+
+function tryAutoStart() {
+  return changeBridge('auto').catch(() => {});
+}
+
+browser.runtime.onStartup?.addListener(tryAutoStart);
+browser.runtime.onInstalled?.addListener(tryAutoStart);
+
 browser.runtime.onMessage.addListener((message, sender) => {
   if (['feedback-start', 'feedback-recall', 'feedback-submit'].includes(message?.action)) {
     const connection = bridge;
@@ -96,6 +163,14 @@ browser.runtime.onMessage.addListener((message, sender) => {
       [...connection.workspaces.values()].find(workspace => workspace.ownedTabs.has(id)) ?? connection,
     message, sender)
       .catch(error => ({ error: error.message }));
+  }
+  if (message?.action === 'list-window-sessions') {
+    if (!isToolbarPopup(browser.runtime, sender)) return false;
+    return listWindowSessions(browser, () => bridge, message).catch(error => ({ error: error.message }));
+  }
+  if (message?.action === 'set-preferred-window') {
+    if (!isToolbarPopup(browser.runtime, sender)) return false;
+    return setPreferredWindow(browser, () => bridge, message).catch(error => ({ error: error.message }));
   }
   if (message?.action === 'feedback-list') {
     if (!isToolbarPopup(browser.runtime, sender)) return false;
@@ -107,47 +182,15 @@ browser.runtime.onMessage.addListener((message, sender) => {
       : evalApproval.decide(message.action, message.token);
     return result.catch(error => ({ error: error.message }));
   }
-  if (sender.url !== browser.runtime.getURL('shared/popup.html') || !['status', 'start', 'stop', 'set-socket'].includes(message?.action)) return false;
-  // Serialize setting writes and launches, but let Stop cancel the native handshake.
-  const transition = bridgeTransition.then(async () => {
-    if (message.action === 'status') {
-      const saved = bridge ? bridge.socketOverride : await storedSocketName();
-      const socketOverride = validSocketName(saved) ? saved : null;
-      return { browser: 'firefox', connected: bridge?.online === true, starting: !!bridge && !bridge.online,
-        socketName: bridge?.socketName ?? socketOverride ?? defaultSocketName, socketOverride,
-        bridgeError: bridgeError ?? (saved === socketOverride ? undefined : invalidSavedSocketName),
-        ...(isToolbarPopup(browser.runtime, sender) ? { ...await evalApproval.status(), feedbackCount: feedbackCount(bridge) } : {}) };
-    }
-    if (message.action === 'set-socket') {
-      if (bridge) throw new Error('Stop the local bridge before changing its socket name');
-      const { socketOverride } = message;
-      if (socketOverride !== null && !validSocketName(socketOverride)) throw new Error(socketNameError);
-      await browser.storage.local.set({ bridgeSocketName: socketOverride });
-      if (bridgeError) void browser.action.setBadgeText({ text: '' }).catch(() => {});
-      bridgeError = undefined;
-    } else if (message.action === 'stop') {
-      if (bridge) stop(bridge);
-      else if (bridgeError) void browser.action.setBadgeText({ text: '' }).catch(() => {});
-      bridgeError = undefined;
-    } else {
-      if (bridge) return { ready: bridge.ready };
-      try {
-        const saved = await storedSocketName();
-        if (saved !== null && !validSocketName(saved)) throw new Error(invalidSavedSocketName);
-        bridgeError = undefined;
-        return { ready: start(saved) };
-      } catch (error) {
-        bridgeError = error.message;
-        throw error;
-      }
-    }
-  });
-  bridgeTransition = transition.catch(() => {});
-  return transition.then(async (result) => {
-    if (result?.ready) await result.ready;
-    else if (result) return result;
-    return { ok: true };
-  }).catch((error) => ({ error: error.message }));
+  if (sender.url !== browser.runtime.getURL('shared/popup.html') || !['status', 'start', 'stop', 'set-socket', 'set-autostart'].includes(message?.action)) return false;
+  const response = message.action === 'status'
+    ? tryAutoStart().then(() => changeBridge('status')).then(async status => ({
+      ...status, ...(isToolbarPopup(browser.runtime, sender) ? {
+        ...await evalApproval.status(), feedbackCount: feedbackCount(bridge), windowPreference: windowPreferenceStatus(bridge),
+      } : {}),
+    }))
+    : changeBridge(message.action, message.action === 'set-autostart' ? message.autostart : message.socketOverride);
+  return response.then(result => result ?? { ok: true }, error => ({ error: error.message }));
 });
 
 browser.windows?.onRemoved?.addListener((id) => forgetWorkspaceWindow(bridge, id));
@@ -209,8 +252,16 @@ async function page(s, op, ...args) {
   const timer = setTimeout(() => release(s), 1700);
   try {
     s.port.postMessage({ id, op, args });
-    const result = await promise;
-    await current(s);
+    let result;
+    try {
+      result = await promise;
+      await current(s);
+    } catch (error) {
+      if ((op === 'interaction' && args[0] === 'commit') || (op === 'findInteraction' && args[1] === 'commit')) {
+        throw new Error(`Firefox interaction outcome indeterminate after dispatch: ${error.message}. Inspect before retrying`);
+      }
+      throw error;
+    }
     if (result?.ok !== true) throw new Error(result?.error || 'Firefox page operation failed');
     return result.value;
   } finally {
@@ -456,7 +507,7 @@ async function command(connection, args, setBeforeReply) {
     const name = terms[0].trim();
     if (!name || name.length > 60 || /[\p{Cc}\p{Cf}]/u.test(name)) throw new Error('Supply a session name of 1–60 characters');
     const sessionId = crypto.randomUUID();
-    workspaces.set(sessionId, { name, groups: new Map(), ownedTabs: new Set() });
+    workspaces.set(sessionId, { name, groups: new Map(), ownedTabs: new Set(), windowId: connection.preferredWindowId });
     return { sessionId, name };
   }
   if (!named && verb === 'session-list' && !terms.length) {
@@ -492,7 +543,7 @@ async function command(connection, args, setBeforeReply) {
   if (verb === 'open' && terms.length === 1) {
     const url = webUrl(terms[0]);
     if (!await hasHostAccess(browser.permissions, url)) throw new Error('Firefox has not granted access to this site');
-    const tab = await openBackgroundTab(browser, owner, url, assertBridge, 'Firefox');
+    const tab = await openBackgroundTab(browser, connection, owner, url, assertBridge, 'Firefox');
     assertBridge();
     owner.ownedTabs.add(tab.id);
     const group = await groupNewTab(owner, tab).catch((error) => {

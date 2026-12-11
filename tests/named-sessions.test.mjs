@@ -17,6 +17,7 @@ test('named sessions group their own tabs and reject commands targeting another 
     } else this.reply = message;
   } };
   const tabs = new Map();
+  let nextTab = 0;
   const groups = new Map();
   const pageActions = [];
   const mouseEvents = [];
@@ -25,15 +26,21 @@ test('named sessions group their own tabs and reject commands targeting another 
   let afterPreview;
   let onMouseEvent;
   let onScrollScript;
+  let onTypeCheck;
+  const pageLocalInputs = [];
+  const textEvents = [];
   let normalWindow = { id: 1, type: 'normal', incognito: false };
   globalThis.chrome = {
     windows: {
-      onRemoved: event(),
+      onRemoved: event(), onFocusChanged: event(),
       async getLastFocused(options) {
         assert.deepEqual(options, { windowTypes: ['normal'] });
         return normalWindow;
       },
-      async get(id) { return { id, type: 'normal', incognito: false }; },
+      async get(id, options) {
+        return { id, type: 'normal', incognito: false, focused: id === normalWindow.id,
+          ...(options?.populate ? { tabs: [...tabs.values()].filter(tab => tab.windowId === id).map(tab => ({ ...tab })) } : {}) };
+      },
       async update(id, options) {
         assert.deepEqual(options, { focused: true });
         normalWindow = await this.get(id);
@@ -49,6 +56,7 @@ test('named sessions group their own tabs and reject commands targeting another 
         mouseEvents.push(params.type);
         await onMouseEvent?.(params);
       }
+      if (method === 'Input.insertText') textEvents.push(params.text);
     } },
     webNavigation: {
       onBeforeNavigate: event(), onCommitted: event(), onHistoryStateUpdated: event(),
@@ -61,21 +69,31 @@ test('named sessions group their own tabs and reject commands targeting another 
     },
     scripting: { async executeScript({ args, target, func }) {
       pageActions.push([target.tabId, args[3]]);
-      if (args[3] === 'click') { clickMotion.push(args[6]); afterPreview?.(); }
+      if (['click', 'findClick'].includes(args[3])) { clickMotion.push(args[6]); afterPreview?.(); }
+      if (args[3] === 'type') onTypeCheck?.();
       const documentId = `document-${target.tabId}`;
       if (func.name === 'interactionInPage') {
         assert.deepEqual(target.documentIds, [documentId]);
-        assert.deepEqual(args.slice(2, 4), ['apply', { kind: 'wheel', dx: 0, dy: 20, start: { ref: '@r1' } }]);
-        assert.equal(args[4].href, tabs.get(target.tabId).url);
-        await onScrollScript?.();
+        assert.equal(args[2], 'apply');
+        pageLocalInputs.push(args[3]);
+        if (args[3].kind === 'wheel') {
+          assert.deepEqual(args[3], { kind: 'wheel', dx: 0, dy: 20, start: { ref: '@r1' } });
+          assert.equal(args[4].href, tabs.get(target.tabId).url);
+          assert.equal(args[4].requireHidden, !tabs.get(target.tabId).active);
+          await onScrollScript?.();
+        }
       }
-      if (['click', 'confirmClick', 'clickReceipt', 'scroll'].includes(args[3])) assert.deepEqual(target.documentIds, [documentId]);
+      if (['click', 'findClick', 'confirmClick', 'clickReceipt', 'scroll', 'waitCursor', 'type', 'move', 'hover'].includes(args[3])) {
+        assert.deepEqual(target.documentIds, [documentId]);
+      }
       if (args[3] === 'confirmClick' && !tabs.get(target.tabId).active) {
         assert.equal(args[5], true);
         assert.equal(args[6], tabs.get(target.tabId).url);
       }
-      const value = ['click', 'scroll'].includes(args[3]) ? { x: 10, y: 10 } : args[3] !== 'waitCursor' || visible;
-      return [{ frameId: 0, documentId, result: { ok: true, value } }];
+      const value = args[2] === 'uniqueControl' ? { ref: '@r1' }
+        : ['click', 'findClick', 'scroll', 'move', 'hover'].includes(args[3]) || args[3]?.kind === 'move' ? { x: 10, y: 10 }
+        : args[3] !== 'waitCursor' || visible;
+      return [{ frameId: 0, documentId, result: args.length === 1 ? true : { ok: true, value } }];
     } },
     tabs: {
       onUpdated: event(), onRemoved: event(),
@@ -93,7 +111,7 @@ test('named sessions group their own tabs and reject commands targeting another 
       },
       async create({ url, windowId, active }) {
         assert.equal(active, false);
-        const tab = { id: tabs.size + 1, groupId: -1, windowId, url, active, status: 'complete' };
+        const tab = { id: ++nextTab, groupId: -1, windowId, url, active, status: 'complete' };
         tabs.set(tab.id, tab);
         return tab;
       },
@@ -169,12 +187,18 @@ test('named sessions group their own tabs and reject commands targeting another 
     assert.equal(tabs.get(second.tab).active, false);
     assert.deepEqual(mouseEvents.splice(0), ['mousePressed', 'mouseReleased']);
     assert.deepEqual(pageActions.at(-1), [second.tab, 'clickReceipt']);
+    onMouseEvent = ({ type }) => {
+      if (type === 'mouseReleased') chrome.webNavigation.onCommitted.fire({ tabId: second.tab, frameId: 0 });
+    };
+    assert.match(await click(), /Click dispatched.*Inspect before retrying/);
+    assert.deepEqual(mouseEvents.splice(0), ['mousePressed', 'mouseReleased']);
+    onMouseEvent = undefined;
     afterPreview = () => { tabs.get(second.tab).active = true; };
     assert.match(await click(), /activation changed/);
     assert.deepEqual(mouseEvents, []);
     tabs.get(second.tab).active = false;
     afterPreview = () => chrome.webNavigation.onHistoryStateUpdated.fire({ tabId: second.tab, frameId: 0 });
-    assert.match(await click(), /document selection expired/);
+    assert.match(await click(), /selected document changed/);
     assert.deepEqual(mouseEvents, []);
     afterPreview = undefined;
     tabs.get(second.tab).active = true; // User selects it manually, never the extension.
@@ -183,10 +207,64 @@ test('named sessions group their own tabs and reject commands targeting another 
     visible = false;
     assert.match(await run('--session', b.sessionId, 'click', '@r1'), /not visible/);
     assert.deepEqual(mouseEvents, ['mouseMoved', 'mousePressed', 'mouseReleased', 'mouseMoved']);
-    assert.deepEqual(clickMotion, [false, false, false, true, true]);
+    assert.deepEqual(clickMotion, [false, false, false, false, true, true]);
 
-    const scroll = () => run('--session', b.sessionId, 'scroll', '20', '@r1');
+    const scopedB = (...args) => run('--session', b.sessionId, ...args);
+    const scroll = () => scopedB('scroll', '20', '@r1');
     mouseEvents.length = 0;
+    normalWindow = savedWindow; // Tab remains active in window 2, but window 1 has focus.
+    for (const args of [['click', '@r1'], ['click', '10', '10'], ['find', 'role', 'button', '--name', 'Submit', 'click']]) {
+      assert.match(await scopedB(...args), /Trusted click refused.*active in an unfocused Chromium window/);
+    }
+    assert.match(await scopedB('type', 'hello'), /requires the active tab in a focused window/);
+    assert.equal(await scroll(), true);
+    assert.deepEqual(await scopedB('move', '10', '10'), { x: 10, y: 10 });
+    assert.deepEqual(await scopedB('hover', '@r1'), { x: 10, y: 10 });
+    assert.deepEqual(pageLocalInputs.splice(0), [
+      { kind: 'wheel', dx: 0, dy: 20, start: { ref: '@r1' } },
+      { kind: 'move', start: { x: 10, y: 10 } }, { kind: 'move', start: { ref: '@r1' } },
+    ]);
+    assert.deepEqual(mouseEvents, []);
+    assert.deepEqual(textEvents, []);
+    normalWindow = { ...savedWindow, id: 2 };
+    visible = true;
+    assert.equal(await scopedB('type', 'hello'), true);
+    assert.deepEqual(textEvents, ['hello']);
+    onTypeCheck = () => { normalWindow = savedWindow; };
+    assert.match(await scopedB('type', 'blocked'), /window focus or tab activation changed/);
+    assert.deepEqual(textEvents, ['hello']);
+    onTypeCheck = undefined;
+    normalWindow = { ...savedWindow, id: 2 };
+    afterPreview = () => { normalWindow = savedWindow; };
+    assert.match(await click(), /window focus or tab activation changed/);
+    assert.deepEqual(mouseEvents, []);
+    afterPreview = undefined;
+    normalWindow = { ...savedWindow, id: 2 };
+    onMouseEvent = ({ type }) => {
+      if (type !== 'mouseMoved') return;
+      chrome.windows.onFocusChanged.fire(-1);
+      chrome.windows.onFocusChanged.fire(2); // Focus lost and restored between observations.
+    };
+    assert.match(await click(), /window focus or tab activation changed/);
+    assert.deepEqual(mouseEvents.splice(0), ['mouseMoved']);
+    onMouseEvent = ({ type }) => { if (type === 'mousePressed') normalWindow = savedWindow; };
+    assert.match(await click(), /interrupted after mouse press.*Inspect before retrying/);
+    assert.deepEqual(mouseEvents.splice(0), ['mouseMoved', 'mousePressed']);
+    tabs.get(second.tab).active = false;
+    onMouseEvent = ({ type }) => { if (type === 'mousePressed') tabs.get(second.tab).active = true; };
+    assert.match(await click(), /interrupted after mouse press.*tab activation changed/);
+    assert.deepEqual(mouseEvents.splice(0), ['mousePressed']);
+    normalWindow = { ...savedWindow, id: 2 };
+    onMouseEvent = ({ type }) => { if (type === 'mouseMoved') normalWindow = savedWindow; };
+    assert.match(await scroll(), /window focus or tab activation changed/);
+    assert.deepEqual(mouseEvents.splice(0), ['mouseMoved']);
+    normalWindow = { ...savedWindow, id: 2 };
+    onMouseEvent = ({ type }) => {
+      if (type === 'mousePressed') chrome.webNavigation.onCommitted.fire({ tabId: second.tab, frameId: 0 });
+    };
+    assert.match(await click(), /interrupted after mouse press.*selected document changed/);
+    assert.deepEqual(mouseEvents.splice(0), ['mouseMoved', 'mousePressed']);
+    onMouseEvent = undefined;
     assert.equal(await scroll(), true);
     assert.deepEqual(mouseEvents.splice(0), ['mouseMoved', 'mouseWheel']);
     tabs.get(second.tab).active = false;
@@ -269,6 +347,42 @@ test('named sessions group their own tabs and reject commands targeting another 
     assert.equal((await run(...B, 'status')).tab, null);
     assert.deepEqual(await run(...B, 'tab-close', String(second.tab)), { tab: second.tab, closed: true });
     assert.match(await run(...B, 'tab-show', String(second.tab)), /not owned/);
+
+    const sender = { id: chrome.runtime.id, url: 'popup' };
+    const popup = message => new Promise(resolve => chrome.runtime.onMessage.fire(message, sender, resolve));
+    const status = async () => (await popup({ action: 'status' })).windowPreference;
+    const { bridgeId, windowId } = await status();
+    assert.equal(windowId, null);
+    const preference = { action: 'set-preferred-window', bridgeId, windowId: 3 };
+    assert.equal(chrome.runtime.onMessage.fire(preference, { ...sender, tab: { id: extra.tab } }, assert.fail), false);
+    const session = async name => ['--session', (await run('session-start', name)).sessionId];
+    const open = async (...scope) => tabs.get((await run(...scope, 'open', 'https://example.test/')).tab);
+    const unopened = await session('Started on automatic');
+    assert.deepEqual(await popup(preference), { ok: true });
+    assert.equal((await status()).windowId, 3);
+    const tabSenderStatus = await new Promise(resolve =>
+      chrome.runtime.onMessage.fire({ action: 'status' }, { ...sender, tab: { id: extra.tab } }, resolve));
+    assert.equal(tabSenderStatus.windowPreference, undefined);
+    const preferred = await session('Started with window 3');
+    assert.deepEqual(await popup({ ...preference, windowId: 4 }), { ok: true });
+    const movedPreference = await session('Started with window 4');
+    const list = { action: 'list-window-sessions', bridgeId, windowId: 3 };
+    assert.equal(chrome.runtime.onMessage.fire(list, { ...sender, tab: { id: extra.tab } }, assert.fail), false);
+    assert.deepEqual(await popup(list), { sessions: [{ sessionId: preferred[1], name: 'Started with window 3' }] });
+    assert.deepEqual(await popup({ ...list, windowId: 4 }), { sessions: [{ sessionId: movedPreference[1], name: 'Started with window 4' }] });
+    assert.match((await popup({ ...list, windowId: -1 })).error, /normal/);
+    assert.deepEqual(await popup({ ...preference, windowId: null }), { ok: true });
+    assert.equal((await status()).windowId, null);
+    assert.equal((await open(...B)).windowId, 2);
+    assert.equal((await open(...unopened)).windowId, 2);
+    const routed = await open(...preferred);
+    assert.equal(routed.windowId, 3);
+    assert.equal(routed.active, false);
+    assert.equal((await open(...movedPreference)).windowId, 4);
+    assert.equal((await open(...await session('Started after clear'))).windowId, 2);
+    assert.equal(tabs.get(extra.tab).windowId, 2);
+    assert.equal(tabs.get(extra.tab).active, true);
+    assert.equal(normalWindow.id, 2);
   } finally {
     delete globalThis.chrome;
   }

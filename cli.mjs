@@ -19,6 +19,10 @@ vabu setup [CHROMIUM_EXTENSION_ID [--config-dir ABSOLUTE_PATH] | --firefox]
 vabu help
     Show CLI options offline.
 
+Keep tabs in the background for automation. Use tab-show only on request
+or for an agreed handoff to the user, never as an automation fallback.
+Use built-in form actions (fill, select-option, set-checked) without eval.
+
 Client-side options for supported browser commands:
     snapshot --brief
     snapshot [--role ROLE] [--find TEXT | --regex PATTERN]

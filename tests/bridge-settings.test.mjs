@@ -54,9 +54,10 @@ for (const browser of ['chrome', 'firefox']) {
     assert.equal(state.browser, browser);
     assert.equal(state.socketName, 'work');
     assert.equal(state.connected, false);
-    assert.equal(state.starting, chromium);
+    assert.equal(state.starting, true);
+    assert.equal(state.autostart, true);
     assert.equal(onMessage.fire({ action: 'set-socket', socketOverride: 'other' }, { url: 'not-popup' }), false);
-    assert.equal(connections, Number(chromium));
+    assert.equal(connections, 1);
     const start = send('start');
     const first = await next('work');
     assert.match((await send('set-socket', { socketOverride: 'other' })).error, /Stop/);
@@ -70,7 +71,7 @@ for (const browser of ['chrome', 'firefox']) {
     assert.equal(first.closed, true);
     assert.deepEqual(toolbar, { badge: '', icon: '/shared/icons/vabu-16.png' });
 
-    if (chromium) {
+    {
       assert.equal(session.data.bridgeMode, 'stopped');
       await import(`${source}?reloaded`);
       await api.runtime.onStartup.fire();
@@ -114,5 +115,45 @@ for (const browser of ['chrome', 'firefox']) {
     assert.equal(legacy.closed, true);
     assert.deepEqual(toolbar, { badge: 'ERR', icon: '/shared/icons/vabu-16.png' });
     assert.equal((await send('status')).connected, false);
+
+    assert.equal(onMessage.fire({ action: 'set-autostart', autostart: false }, { url: 'not-popup' }), false);
+    assert.match((await send('set-autostart', { autostart: 'yes' })).error, /Invalid/);
+    assert.deepEqual(await send('set-autostart', { autostart: false }), { ok: true });
+    delete session.data.bridgeMode; // A new browser session.
+    await api.runtime.onStartup.fire();
+    await api.runtime.onInstalled.fire();
+    assert.equal((await send('status')).autostart, false);
+    assert.equal(connections, 3);
+
+    assert.deepEqual(await send('set-autostart', { autostart: true }), { ok: true });
+    await api.runtime.onStartup.fire();
+    assert.equal((await send('status')).connected, false);
+    assert.equal(connections, 3); // Enabling waits for the next browser session.
+    delete session.data.bridgeMode;
+    await api.runtime.onStartup.fire();
+    const automatic = await next(`${browser}-default`);
+    await api.runtime.onInstalled.fire();
+    assert.equal(connections, 4);
+    await automatic.onMessage.fire({ startupError: 'Host failed' });
+    assert.match((await send('status')).bridgeError, /Host failed/);
+    await api.runtime.onStartup.fire();
+    assert.equal(connections, 4); // A failed automatic attempt is not retried.
+    const manual = send('start');
+    const retry = await next(`${browser}-default`);
+    await retry.onMessage.fire({ ready: true, socketName: `${browser}-default` });
+    assert.deepEqual(await manual, { ok: true });
+    assert.deepEqual(await send('set-autostart', { autostart: false }), { ok: true });
+    assert.equal((await send('status')).connected, true); // Changing preference does not stop it.
+    assert.deepEqual(await send('stop'), { ok: true });
+    assert.equal((await send('status')).connected, false);
+    assert.equal(connections, 5);
+    assert.deepEqual(await send('set-autostart', { autostart: true }), { ok: true });
+    delete session.data.bridgeMode;
+    assert.equal((await send('status')).starting, true); // Startup event missed: popup fallback.
+    const fallbackAuto = await next(`${browser}-default`);
+    await fallbackAuto.onMessage.fire({ ready: true, socketName: `${browser}-default` });
+    assert.equal((await send('status')).connected, true);
+    assert.equal(connections, 6);
+    await send('stop');
   });
 }

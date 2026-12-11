@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { forgetWorkspaceWindow, manageOwnedTab, openBackgroundTab, watchManagedGroup } from '../extension/shared/tab-lifecycle.mjs';
+import { forgetWorkspaceWindow, manageOwnedTab, openBackgroundTab, setPreferredWindow, watchManagedGroup } from '../extension/shared/tab-lifecycle.mjs';
 
 const href = 'https://example.test/';
 const normal = id => ({ id, type: 'normal', incognito: false });
@@ -28,7 +28,7 @@ test('background opens keep independent window anchors and recover after window 
       return options;
     } },
   };
-  const open = workspace => openBackgroundTab(api, workspace, new URL(href), noop, 'Browser');
+  const open = workspace => openBackgroundTab(api, bridge, workspace, new URL(href), noop, 'Browser');
   await assert.rejects(open(owner), /Window disappeared/);
   fail = false;
   focused = 2;
@@ -43,6 +43,92 @@ test('background opens keep independent window anchors and recover after window 
   assert.equal((await open(owner)).windowId, 4);
   assert.equal((await open(bridge)).windowId, 3);
 });
+
+test('preference changes reject invalid windows, superseded requests and bridge races', async () => {
+  const connection = { online: true, windowPreferenceBridgeId: 'bridge', groups: new Map(), workspaces: new Map() };
+  let bridge = connection, window = normal(2), duringGet = noop;
+  const onRemoved = event();
+  onRemoved.addListener(id => forgetWorkspaceWindow(bridge, id));
+  const api = { windows: { onRemoved, async get() { await duringGet(); return window; } } };
+  const set = (windowId, bridgeId = 'bridge') => setPreferredWindow(api, () => bridge, { bridgeId, windowId });
+  await assert.rejects(set(2, 'old'), /bridge changed/i);
+  await assert.rejects(set(-2), /non-private/);
+  for (const invalid of [{ ...normal(2), incognito: true }, { ...normal(2), type: 'popup' }, normal(3)]) {
+    window = invalid;
+    await assert.rejects(set(2), /non-private/);
+    assert.equal(connection.preferredWindowId, undefined);
+  }
+  window = normal(2);
+  duringGet = () => onRemoved.fire(2); // A stale snapshot can outlive the remove event.
+  await assert.rejects(set(2), /non-private/);
+  duringGet = () => { bridge = { ...connection }; };
+  await assert.rejects(set(2), /bridge changed/i);
+  bridge = connection;
+  duringGet = noop;
+  connection.busy = true;
+  await assert.rejects(set(2), /current VABU command/);
+  connection.busy = false;
+  assert.deepEqual(await set(2), { ok: true });
+  assert.equal(connection.preferredWindowId, 2);
+  const { promise, resolve } = Promise.withResolvers();
+  duringGet = () => promise;
+  const selection = set(2);
+  assert.deepEqual(await set(null), { ok: true });
+  resolve();
+  await assert.rejects(selection, /superseded/);
+  assert.equal(connection.preferredWindowId, undefined);
+  assert.equal(onRemoved.size, 1);
+});
+
+for (const preferred of [false, true]) {
+  test(`create failure preserves the ${preferred ? 'preferred' : 'implicit'} anchor until its removal`, async () => {
+    const named = { groups: new Map([[2, 42]]), windowId: 2 };
+    const connection = { groups: new Map([[2, 41]]), windowId: 2, workspaces: new Map([['named', named]]) };
+    if (preferred) connection.preferredWindowId = 2;
+    const owner = preferred ? named : connection;
+    const onRemoved = event();
+    onRemoved.addListener(id => forgetWorkspaceWindow(connection, id));
+    const attempts = [];
+    const failure = new Error('Create failed');
+    let removed = 9, lookups = 0;
+    const api = {
+      windows: {
+        async get() { lookups++; throw new Error('Window lookup failed'); },
+        async getLastFocused() { return normal(3); },
+      },
+      tabs: { async create(options) {
+        attempts.push(options);
+        if (options.windowId === 2) {
+          onRemoved.fire(removed);
+          throw failure;
+        }
+        return options;
+      } },
+    };
+    const open = () => openBackgroundTab(api, connection, owner, new URL(href), noop, 'Browser');
+    await assert.rejects(open(), error => error === failure);
+    assert.deepEqual(attempts.map(({ windowId }) => windowId), [2]);
+    assert.equal(lookups, 0);
+    assert.equal(connection.windowId, 2);
+    assert.equal(named.windowId, 2);
+    assert.equal(connection.preferredWindowId, preferred ? 2 : undefined);
+    assert.equal(connection.groups.get(2), 41);
+    assert.equal(named.groups.get(2), 42);
+
+    removed = 2;
+    assert.equal((await open()).windowId, 3);
+    assert.equal(connection.preferredWindowId, undefined);
+    assert.equal(connection.groups.has(2), false);
+    assert.equal(named.groups.has(2), false);
+    assert.deepEqual(attempts, [2, 2, 3].map(windowId => ({ windowId, url: href, active: false })));
+    api.windows.getLastFocused = assert.fail;
+    api.tabs.create = async options => {
+      onRemoved.fire(3);
+      return options;
+    };
+    await assert.rejects(open(), /work window changed/); // A returned tab is never retried.
+  });
+}
 
 test('managed group assertions reject live ownership loss and relevant events after verification', async () => {
   const selected = { id: 10, windowId: 2, groupId: 42 };

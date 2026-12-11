@@ -39,7 +39,15 @@ function popup(browser) {
     async sendMessage(message) {
       actions.push({ ...message });
       if (message.action === 'status') return { ...state };
+      if (message.action === 'list-window-sessions') return { sessions: fixture.sessions ?? [] };
       if (message.action === 'feedback-list') return { feedback: fixture.inbox ?? [], total: state.feedbackCount ?? 0 };
+      if (message.action === 'set-preferred-window') {
+        state.windowPreference = { bridgeId: message.bridgeId, windowId: message.windowId };
+      }
+      if (message.action === 'set-autostart') {
+        if (fixture.failSave) return { error: 'Storage unavailable' };
+        state.autostart = message.autostart;
+      }
       if (message.action === 'set-socket') {
         if (fixture.failSave) return { error: 'Storage unavailable' };
         state.socketOverride = message.socketOverride;
@@ -65,10 +73,11 @@ function popup(browser) {
       return channel;
     },
   };
-  runInNewContext(source, { defaultSocketNames, socketNameError, validSocketName, [browser === 'firefox' ? 'browser' : 'chrome']: { runtime, permissions },
+  const windows = { async getCurrent() { return fixture.currentWindow; } };
+  runInNewContext(source, { defaultSocketNames, socketNameError, validSocketName, [browser === 'firefox' ? 'browser' : 'chrome']: { runtime, permissions, windows },
     window: { close() { permissionActions.push(['close']); } },
     navigator: { clipboard: { async writeText(text) { copied.push(text); } } },
-    document: { querySelector: select, createElement: element }, setTimeout(fn) { fixture.poll = fn; }, clearTimeout() {} });
+    document: { querySelector: select, createElement: element, createElementNS: element }, setTimeout(fn) { fixture.poll = fn; }, clearTimeout() {} });
   return fixture;
 }
 
@@ -91,6 +100,112 @@ test('popup opens on feedback and keeps settings behind a reversible view', asyn
   assert.equal(toggle.textContent, 'Settings');
   assert.equal(toggle.attributes['aria-expanded'], 'false');
   assert.deepEqual(actions, [{ action: 'status' }]);
+});
+
+test('main popup chooses its own normal window for future sessions or reverts to automatic', async () => {
+  for (const browser of ['chrome', 'firefox']) {
+    const fixture = popup(browser);
+    const { select, state, actions } = fixture;
+    const prefer = select('#prefer-window');
+    const automatic = select('#automatic-window');
+    const windowState = () => select('#session-window-state').textContent;
+    const click = { isTrusted: true };
+    const poll = async () => { fixture.poll(); await setImmediate(); };
+    await setImmediate();
+    assert.equal(prefer.disabled, true);
+    assert.equal(automatic.disabled, true);
+    state.connected = true;
+    state.windowPreference = { bridgeId: 'bridge', windowId: null };
+    fixture.currentWindow = { id: 7, type: 'normal', incognito: false };
+    await poll();
+    assert.match(windowState(), /automatic/);
+    assert.equal(prefer.disabled, false);
+    assert.equal(automatic.disabled, true);
+    automatic.click(click);
+    prefer.click({ isTrusted: false });
+    select('#settings-toggle').click();
+    prefer.click(click);
+    select('#settings-toggle').click();
+    fixture.currentWindow.incognito = true; // Revalidate the destination at click time.
+    prefer.click(click);
+    await setImmediate();
+    assert.match(select('#session-window-status').textContent, /non-private/);
+    assert.equal(prefer.disabled, true);
+    assert.equal(actions.some(({ action }) => action === 'set-preferred-window'), false);
+
+    fixture.currentWindow.incognito = false;
+    await poll();
+    prefer.click(click);
+    await setImmediate();
+    assert.deepEqual(actions.slice(-3), [
+      { action: 'set-preferred-window', bridgeId: 'bridge', windowId: 7 }, { action: 'status' },
+      { action: 'list-window-sessions', bridgeId: 'bridge', windowId: 7 },
+    ]);
+    assert.match(windowState(), /this window/);
+    assert.equal(prefer.disabled, true);
+    assert.equal(automatic.disabled, false);
+    state.windowPreference = { bridgeId: 'bridge', windowId: 8 };
+    await poll();
+    assert.match(windowState(), /another window/);
+    assert.equal(prefer.disabled, false);
+    automatic.click(click);
+    await setImmediate();
+    assert.deepEqual(actions.slice(-3), [
+      { action: 'set-preferred-window', bridgeId: 'bridge', windowId: null }, { action: 'status' },
+      { action: 'list-window-sessions', bridgeId: 'bridge', windowId: 7 },
+    ]);
+    assert.match(windowState(), /automatic/);
+    assert.equal(automatic.disabled, true);
+  }
+});
+
+test('window sessions copy an invocation without changing browser state', async () => {
+  for (const browser of ['chrome', 'firefox']) {
+    const fixture = popup(browser);
+    await setImmediate();
+    fixture.state.connected = true;
+    fixture.state.windowPreference = { bridgeId: 'bridge', windowId: null };
+    fixture.currentWindow = { id: 7, type: 'normal', incognito: false };
+    fixture.sessions = [{ name: '<Checkout>', sessionId: 'opaque-id' }];
+    fixture.poll();
+    await setImmediate();
+    const item = fixture.select('#window-sessions').children[0];
+    assert.equal(item.children[0].textContent, '<Checkout>');
+    assert.equal(item.children[1].textContent, '');
+    assert.equal(item.children[1].title, 'Copy for agent');
+    assert.equal(item.children[1].attributes['aria-label'], 'Copy for agent: <Checkout>');
+    assert.equal(item.children[1].children[0].attributes['aria-hidden'], 'true');
+    await item.children[1].click({ isTrusted: true });
+    assert.deepEqual(fixture.copied, [`vabu --socket ${browser}-default --session opaque-id`]);
+    assert.equal(fixture.select('#window-sessions-status').textContent, 'Session invocation copied.');
+    assert.deepEqual(fixture.actions.map(x => x.action), ['status', 'status', 'list-window-sessions']);
+    fixture.currentWindow.incognito = true;
+    fixture.poll();
+    await setImmediate();
+    assert.equal(fixture.select('#window-sessions').children.length, 0);
+  }
+});
+
+test('autostart setting is shared, reports errors and never starts the bridge', async () => {
+  for (const browser of ['chrome', 'firefox']) {
+    const fixture = popup(browser);
+    const { select, actions, state } = fixture;
+    await setImmediate();
+    const checkbox = select('#autostart');
+    assert.equal(checkbox.checked, true);
+    checkbox.checked = false;
+    checkbox.change();
+    await setImmediate();
+    assert.equal(state.autostart, false);
+    assert.deepEqual(actions.slice(-2), [{ action: 'set-autostart', autostart: false }, { action: 'status' }]);
+    assert.equal(actions.some(({ action }) => action === 'start'), false);
+    fixture.failSave = true;
+    checkbox.checked = true;
+    checkbox.change();
+    await setImmediate();
+    assert.equal(checkbox.checked, false);
+    assert.equal(select('#autostart-status').textContent, 'Storage unavailable');
+  }
 });
 
 test('popup copies the displayed socket and CLI command', async () => {

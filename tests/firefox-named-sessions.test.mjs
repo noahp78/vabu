@@ -18,9 +18,11 @@ test('Firefox named sessions isolate selection, ownership and safe group reuse',
   let nextTab = 1;
   let windowId = 1;
   let granted = true;
+  let unavailableWindow;
+  let navigateOnInteractionCommit = false;
   let native;
   globalThis.browser = {
-    runtime: { onMessage: event(), getURL: () => 'popup', getManifest: () => ({ version: '1.2.3' }), connectNative: () => native = {
+    runtime: { id: 'fixture-extension', onMessage: event(), getURL: () => 'popup', getManifest: () => ({ version: '1.2.3' }), connectNative: () => native = {
       onMessage: event(), onDisconnect: event(), disconnect() {}, postMessage(message) {
         if (message.type === 'configure') {
           assert.equal(message.socketName, 'firefox-default');
@@ -28,7 +30,7 @@ test('Firefox named sessions isolate selection, ownership and safe group reuse',
         } else this.reply = message;
       },
     } },
-    storage: { local: { async get() { return {}; } } },
+    storage: { local: { async get() { return {}; } }, session: { async set() {} } },
     action: { async setBadgeText() {}, async setIcon() {} },
     permissions: { onRemoved: event(), async contains() { return granted; }, async getAll() { return { origins: ['<all_urls>'] }; } },
     windows: {
@@ -37,7 +39,10 @@ test('Firefox named sessions isolate selection, ownership and safe group reuse',
         assert.deepEqual(options, { windowTypes: ['normal'] });
         return { id: windowId, type: 'normal', incognito: !windowId };
       },
-      async get(id) { return { id, type: 'normal', incognito: false }; },
+      async get(id) {
+        if (id === unavailableWindow) throw new Error('Window lookup failed');
+        return { id, type: 'normal', incognito: false };
+      },
       async update(id, options) {
         assert.deepEqual(options, { focused: true });
         windowId = id;
@@ -70,6 +75,7 @@ test('Firefox named sessions isolate selection, ownership and safe group reuse',
       async create(options) {
         assert.equal(options.url, url);
         assert.equal(options.active, false);
+        if (options.windowId === unavailableWindow) throw new Error('Create failed');
         const tab = { id: ++nextTab, ...options, status: 'complete' };
         tabs.set(tab.id, tab);
         return tab;
@@ -83,8 +89,12 @@ test('Firefox named sessions isolate selection, ownership and safe group reuse',
         assert.deepEqual(options, { name: 'vabu-selected-document', frameId: 0 });
         return { onMessage: event(), onDisconnect: event(), disconnect() {
           actions.push([tabId, 'disconnect']);
-        }, postMessage({ id, op }) {
+        }, postMessage({ id, op, args }) {
           actions.push([tabId, op]);
+          if (navigateOnInteractionCommit && op === 'interaction' && args[0] === 'commit') {
+            browser.tabs.onUpdated.fire(tabId, { status: 'loading' });
+            return;
+          }
           this.onMessage.fire({ id, result: { ok: true, value: op === 'snapshot' ? { tabId } : true } });
         } };
       },
@@ -96,7 +106,8 @@ test('Firefox named sessions isolate selection, ownership and safe group reuse',
   };
   try {
     await import('../extension/firefox/background.mjs');
-    const popup = action => browser.runtime.onMessage.fire({ action }, { url: 'popup' });
+    const sender = { id: browser.runtime.id, url: 'popup' };
+    const popup = (action, data) => browser.runtime.onMessage.fire({ action, ...data }, sender);
     assert.deepEqual(await popup('start'), { ok: true });
     async function send(...args) {
       await native.onMessage.fire({ id: 'fixture', args });
@@ -215,10 +226,53 @@ test('Firefox named sessions isolate selection, ownership and safe group reuse',
     assert.deepEqual(await run('tab-close', String(unused.tab)), { tab: unused.tab, closed: true });
     await fails(/not owned/, 'tab-close', String(unused.tab));
     await run('use', String(second.tab)); // Ending a session does not permanently claim its tabs.
+    assert.deepEqual(await run('session-list'), []);
+    const status = async () => (await popup('status')).windowPreference;
+    const { bridgeId } = await status();
+    assert.equal((await status()).windowId, null);
+    const preference = { bridgeId, windowId: 3 };
+    const action = 'set-preferred-window';
+    assert.equal(browser.runtime.onMessage.fire({ action, ...preference }, { ...sender, frameId: 1 }), false);
+    assert.deepEqual(await popup(action, preference), { ok: true });
     const c = await run('session-start', 'Temporary');
+    const C = ['--session', c.sessionId];
+    const unopened = await run('session-start', 'No tabs before close');
+    const list = { bridgeId, windowId: 3 };
+    assert.equal(browser.runtime.onMessage.fire({ action: 'list-window-sessions', ...list }, { ...sender, frameId: 1 }), false);
+    assert.deepEqual(await popup('list-window-sessions', list), { sessions: [c, unopened] });
+    assert.deepEqual(await popup('list-window-sessions', { ...list, windowId: 4 }), { sessions: [] });
+    assert.match((await popup('list-window-sessions', { ...list, windowId: -1 })).error, /normal/);
+    const open = async (...scope) => tabs.get((await run(...scope, 'open', url)).tab);
+    const routed = await open(...C);
+    assert.equal(routed.windowId, 3);
+    assert.equal(routed.active, false);
+    windowId = 2;
+    assert.equal((await open()).windowId, 1); // The unscoped workspace keeps its own anchor.
+    assert.equal(tabs.get(regular.tab).active, true);
+    assert.equal(windowId, 2);
+    const tabsBeforeFailure = tabs.size;
+    unavailableWindow = 3;
+    await fails(/^Create failed$/, ...C, 'open', url);
+    assert.equal(tabs.size, tabsBeforeFailure);
+    assert.equal((await status()).windowId, 3);
+    unavailableWindow = undefined;
+    assert.deepEqual(await popup('list-window-sessions', list), { sessions: [c, unopened] });
+    browser.windows.onRemoved.fire(3);
+    assert.equal((await status()).windowId, null);
+    assert.equal((await open(...C)).windowId, 2);
+    const automatic = await run('session-start', 'Started after close');
+    assert.deepEqual(await popup(action, { ...preference, windowId: 4 }), { ok: true });
+    assert.equal((await open('--session', unopened.sessionId)).windowId, 2);
+    assert.equal((await open('--session', automatic.sessionId)).windowId, 2);
+    await run('use', String(second.tab));
+    navigateOnInteractionCommit = true;
+    await fails(/outcome indeterminate after dispatch: .*Inspect before retrying/, 'click', '1', '1');
+    assert.equal((await run('status')).tab, null);
     assert.deepEqual(await popup('stop'), { ok: true });
     assert.deepEqual(await popup('start'), { ok: true });
     assert.deepEqual(await run('session-list'), []);
+    assert.equal((await status()).windowId, null);
+    assert.match((await popup(action, preference)).error, /bridge changed/i);
     await fails(/Unknown VABU session ID/, '--session', c.sessionId, 'status');
     assert.deepEqual(await popup('stop'), { ok: true });
   } finally {

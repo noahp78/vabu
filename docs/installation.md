@@ -15,7 +15,7 @@ vabu status
 
 On Linux, `vabu setup ID` defaults to Google Chrome. For Chromium or a custom user-data directory, pass `--config-dir /absolute/browser/config-root`, not a profile subdirectory such as `Default`.
 
-For Firefox, download the matching `vabu-firefox-<version>.zip` and load it with **Load Temporary Add-on** in `about:debugging#/runtime/this-firefox`. Run `sh install.sh --firefox` instead of the Chrome setup. Open the popup, click **Start local bridge**, then run `vabu --socket firefox-default status`. The unsigned add-on must be loaded again after Firefox restarts.
+For Firefox, download the matching `vabu-firefox-<version>.zip` and load it with **Load Temporary Add-on** in `about:debugging#/runtime/this-firefox`. Run `sh install.sh --firefox` instead of the Chrome setup. Open the popup and, if the automatic attempt failed (for example, before host registration), click **Start local bridge**. Then run `vabu --socket firefox-default status`. The unsigned add-on must be loaded again after Firefox restarts.
 
 ## Install from source
 
@@ -28,11 +28,13 @@ node cli.mjs status
 
 The direct `install.mjs` command defaults to Google Chrome on macOS and Chromium on Linux (`${XDG_CONFIG_HOME:-$HOME/.config}/chromium`). Use `--config-dir` for a different browser root. On Linux, Google Chrome typically uses `${XDG_CONFIG_HOME:-$HOME/.config}/google-chrome`.
 
-For Firefox, run `node extension/firefox/package.mjs`, temporarily load `dist/firefox/manifest.json`, and register the bridge with `node install.mjs --firefox`. Firefox requires manual bridge startup. See the [Firefox guide](firefox.md).
+For Firefox, run `node extension/firefox/package.mjs`, temporarily load `dist/firefox/manifest.json`, and register the bridge with `node install.mjs --firefox`. If the automatic attempt happened before registration, start the bridge manually from the popup. See the [Firefox guide](firefox.md).
 
-On Chrome, open VABU from the Extensions menu. The bridge starts automatically; use **Start local bridge** if the first attempt failed. **Stop local bridge** also suppresses automatic restart for the rest of the Chrome session. The optional Pi [skill](../SKILL.md) is not required for the CLI. It fetches guidance from the loaded extension with `vabu --socket NAME instructions`; you do not need to reinstall it for each browser update. If a bridge does not recognize `instructions`, reload or update that profile’s extension.
+On Chrome and Firefox, open VABU from the Extensions menu. The bridge attempts to start automatically once per browser session; use **Start local bridge** if the attempt failed. **Stop local bridge** suppresses automatic restart for the rest of the session. In **Settings**, automatic startup can be disabled per profile; changing it does not start or stop the bridge, and enabling it takes effect next browser session. The optional Pi [skill](../SKILL.md) is not required for the CLI. It fetches guidance from the loaded extension with `vabu --socket NAME instructions`; you do not need to reinstall it for each browser update. If a bridge does not recognize `instructions`, reload or update that profile’s extension.
 
 ## Upgrade or migrate an unpacked installation
+
+Starting with VABU 0.5.2, Firefox also attempts to start the local bridge automatically. If you prefer to start it manually, turn off **Start local bridge automatically** in the Firefox popup’s **Settings**. To stop a bridge that is already running, use **Stop local bridge** in the main view.
 
 If you installed the old release package, stop the bridge and run `npm uninstall --global --prefix "$HOME/.local" @noahp78/vacu` before installing the new archive. Both packages install a `vabu` executable, so remove the old package first to avoid a conflict. Replace `vacu` in scripts with `vabu` and rename any `VACU_SCREENSHOT_*` variables to `VABU_SCREENSHOT_*`. Keep `install.sh` and the archive from the same release; older downloads retain their original filenames.
 
