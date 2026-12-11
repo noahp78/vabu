@@ -86,7 +86,7 @@ export function interactionInPage(origin, overlayKey, phase, payload, background
   const checkBackgroundScroll = () => {
     if (!backgroundScroll) return;
     if (Date.now() >= backgroundScroll.deadline) throw new Error('Scroll timed out; input may have been applied. Inspect before retrying');
-    if (!document.hidden || globalThis.origin !== origin || location.href !== backgroundScroll.href) {
+    if ((backgroundScroll.requireHidden && !document.hidden) || globalThis.origin !== origin || location.href !== backgroundScroll.href) {
       throw new Error('Background scroll cancelled: tab activation or document changed');
     }
   };
@@ -149,25 +149,46 @@ export function interactionInPage(origin, overlayKey, phase, payload, background
   const send = (element, type, point, options) => fire(element, type.startsWith('pointer')
     ? new PointerEvent(type, { ...mouse(point, options), pointerId: 1, pointerType: 'mouse', isPrimary: true })
     : new MouseEvent(type, mouse(point, options)));
+  const navigationUrl = (value, base, target) => {
+    const url = new URL(value, base);
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+      throw new Error('Only HTTP(S) link and form destinations are supported');
+    }
+    // Only the current context or a fresh one; a name can resolve outside this document.
+    // HTML keywords are ASCII case-insensitive, not Unicode case-insensitive.
+    if (!['', '_self', '_blank'].includes(target.replace(/[A-Z]/g, c => c.toLowerCase()))) {
+      throw new Error('Only default, _self or _blank browsing targets are supported');
+    }
+    return url.href;
+  };
   const activation = (element) => {
     const label = element.closest('label');
     const control = label?.control ?? element.closest('input, button, select, textarea, summary');
     const link = element.closest('a, area');
     const form = control?.form;
-    const base = document.querySelector('base[target]')?.getAttribute('target');
-    const linkTarget = link?.getAttribute('target') ?? base ?? '';
-    const download = link?.getAttribute('download');
-    const formTarget = control?.getAttribute('formtarget') ?? form?.getAttribute('target') ?? base ?? '';
-    const href = link?.hasAttribute('href') ? new URL(link.getAttribute('href'), document.baseURI).href : null;
-    const actionAttr = control?.getAttribute('formaction') ?? form?.getAttribute('action');
-    const action = form ? new URL(actionAttr || location.href, document.baseURI).href : null;
-    // Leave tab creation, downloads, and user-activation requirements to the browser.
-    // Non-web schemes can execute code or hand off to browser/OS UI outside this document.
-    if ((href && !/^https?:/i.test(href)) ||
-        (form && ['submit', 'image'].includes(control.type) && !/^https?:/i.test(action))) {
-      throw new Error('Only HTTP(S) link and form destinations are supported');
+    const submits = form && ['submit', 'image'].includes(control.type);
+    const html = 'http://www.w3.org/1999/xhtml';
+    const baseTarget = () => Array.from(document.querySelectorAll('base[target]'))
+      .find(base => base.namespaceURI === html)?.getAttribute('target') ?? '';
+    let hrefAttr = link?.getAttribute('href') ?? null;
+    const targetAttr = link?.getAttribute('target');
+    const svgLink = link?.namespaceURI === 'http://www.w3.org/2000/svg';
+    if (svgLink) {
+      const xlink = 'http://www.w3.org/1999/xlink';
+      hrefAttr ??= link.getAttributeNS(xlink, 'href');
+      // Gecko may use animated SVG values and legacy XLink targeting. Only accept
+      // links whose effective SVG values match the attributes we can verify.
+      if (link.href?.animVal !== (hrefAttr ?? '') || link.target?.animVal !== (targetAttr ?? '')
+        || link.hasAttributeNS(xlink, 'show')) throw new Error('Unsupported SVG link destination or target');
     }
-    return [element, label, control, control?.type, link, href, linkTarget, download, form, action, formTarget,
+    // An empty SVG animated target can fall back to the document's base target.
+    const linkTarget = hrefAttr === null ? null : (svgLink ? targetAttr || null : targetAttr) ?? baseTarget();
+    const formTarget = submits ? control.getAttribute('formtarget') ?? form.getAttribute('target') ?? baseTarget() : null;
+    // Leave tab creation, downloads, and user-activation requirements to the browser.
+    const href = linkTarget === null ? null : navigationUrl(hrefAttr, link.baseURI, linkTarget);
+    const actionAttr = submits ? control.getAttribute('formaction') ?? form.getAttribute('action') : null;
+    const action = submits ? navigationUrl(actionAttr || location.href, document.baseURI, formTarget) : null;
+    return [element, label, control, control?.type, link, href, linkTarget, link?.getAttribute('download'), form, action, formTarget,
       control?.getAttribute('formmethod'), control?.getAttribute('formenctype'), form?.getAttribute('method'), form?.getAttribute('enctype')];
   };
   const checkedHit = (saved) => {

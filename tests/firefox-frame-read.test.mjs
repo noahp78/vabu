@@ -39,7 +39,7 @@ test('Firefox binds frame reads and screenshots to the owned, selected document 
         else this.reply = message;
       },
     } },
-    storage: { local: { async get() { return { ...storage }; }, async set(settings) { Object.assign(storage, settings); } } },
+    storage: { local: { async get() { return { ...storage }; }, async set(settings) { Object.assign(storage, settings); } }, session: { async set() {} } },
     action: { async setBadgeText() {}, async setIcon() {} },
     permissions: { onRemoved: event(), async contains({ origins }) {
       return origins.every((origin) => origin === '<all_urls>' ? captureGrant : origin.includes('child.example') ? childGranted : rootGranted);

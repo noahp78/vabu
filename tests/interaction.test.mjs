@@ -7,14 +7,15 @@ const origin = 'http://127.0.0.1:8888';
 function fixture(t) {
   const log = [];
   const overlays = new Map();
-  const doc = { querySelector: () => null, baseURI: `${origin}/`, createElement: () => ({}) };
+  const doc = { querySelectorAll: () => [], baseURI: `${origin}/`, createElement: () => ({}) };
   const top = {};
   top.top = top;
   class FakeEvent {
     constructor(type, options) { Object.assign(this, options, { type }); }
   }
   const element = (tag = 'div', type) => ({
-    localName: tag, type, ownerDocument: doc, isConnected: true,
+    localName: tag, namespaceURI: 'http://www.w3.org/1999/xhtml', type, ownerDocument: doc, isConnected: true,
+    get baseURI() { return doc.baseURI; },
     closest(selector) {
       return selector.split(/,\s*/).some((part) => part === tag || part === `input[type=${this.type}]` ||
         (part === ':disabled' && this.disabled)) ? this : null;
@@ -45,7 +46,7 @@ function fixture(t) {
   doc.elementFromPoint = () => button;
   doc.activeElement = field;
   const globals = {
-    vabuCursorState: state, document: doc, location: { origin }, origin, window: top, innerWidth: 100, innerHeight: 100,
+    vabuCursorState: state, document: doc, location: { origin, href: `${origin}/` }, origin, window: top, innerWidth: 100, innerHeight: 100,
     matchMedia: () => ({ matches: false }), getComputedStyle: (node) => node.styles ?? {},
     Event: FakeEvent, MouseEvent: FakeEvent, PointerEvent: FakeEvent, KeyboardEvent: FakeEvent, WheelEvent: FakeEvent,
     InputEvent: FakeEvent, HTMLTextAreaElement: class {}, HTMLSelectElement: select.constructor,
@@ -109,12 +110,12 @@ test('abort after navigation, changed hit, same-node href change, or iframe over
   assert.equal(log.length, 0);
 });
 
-test('synthetic clicks leave HTTP(S) downloads and browsing targets to the browser', async (t) => {
+test('synthetic clicks leave allowed HTTP(S) downloads, links and form submissions to the browser', async (t) => {
   const { ctx, doc, element, log } = fixture(t);
   const download = Object.assign(element('a'), { href: '/file', download: '' });
-  const link = Object.assign(element('a'), { href: 'https://other.example/', target: '_blank' });
+  const link = Object.assign(element('a'), { href: 'HTTPS://other.example/', target: '_BlAnK' });
   const submit = Object.assign(element('button', 'submit'), {
-    form: Object.assign(element('form'), { action: '/submit', target: 'Result' }),
+    form: Object.assign(element('form'), { action: '/submit', target: '_SeLf' }),
   });
   const click = () => commands['mouse-click'](['left', '-', '10', '10'], ctx);
   for (const hidden of [false, true]) {
@@ -129,10 +130,93 @@ test('synthetic clicks leave HTTP(S) downloads and browsing targets to the brows
   ctx.waitForCursor = async () => { delete download.download; };
   await assert.rejects(click(), /Target changed/);
   doc.elementFromPoint = () => link;
-  ctx.waitForCursor = async () => { link.target = 'Other'; };
+  ctx.waitForCursor = async () => { link.target = '_self'; };
   await assert.rejects(click(), /Target changed/);
-  link.href = 'javascript:void(0)';
+  link.href = 'mailto:fixture@example.test';
   await assert.rejects(click(), /Only HTTP\(S\)/);
+  assert.deepEqual(log, []);
+});
+
+test('synthetic navigation checks link targets, the base target and submitter overrides', async (t) => {
+  const { ctx, doc, element, log } = fixture(t);
+  const base = Object.assign(element('base'), { target: 'Preview' });
+  const link = Object.assign(element('a'), { href: '/page', download: '' });
+  const form = Object.assign(element('form'), { action: '/submit' });
+  const submit = Object.assign(element('input', 'image'), { form });
+  const button = Object.assign(element('button', 'button'), { form });
+  doc.querySelectorAll = () => [base, Object.assign(element('base'), { target: '_self' })];
+  const click = (target) => {
+    doc.elementFromPoint = () => target;
+    return commands['mouse-click'](['left', '-', '10', '10'], ctx);
+  };
+  for (const target of [link, submit]) await assert.rejects(click(target), /browsing targets/);
+  for (const target of ['Result', '_parent', '_ToP', '_blank ', '_blanK']) {
+    link.target = form.target = target;
+    await assert.rejects(click(link), /browsing targets/);
+    await assert.rejects(click(submit), /browsing targets/);
+  }
+  link.target = '_self';
+  form.target = '_blank';
+  submit.formtarget = 'Result';
+  await assert.rejects(click(submit), /browsing targets/);
+  assert.deepEqual(log, []);
+  await click(link); // Explicit target overrides base[target].
+  delete submit.formtarget;
+  await click(submit); // A safe explicit form target overrides base[target].
+  form.target = 'Result';
+  submit.formtarget = '_BLANK';
+  await click(submit);
+  await click(button); // A non-submitting control does not use a form target.
+  submit.formaction = 'mailto:fixture@example.test';
+  await assert.rejects(click(submit), /Only HTTP\(S\)/);
+  delete submit.formaction;
+  delete link.target;
+  delete submit.formtarget;
+  delete form.target;
+  base.target = '_self';
+  log.length = 0;
+  ctx.waitForCursor = async () => { base.target = '_blank'; };
+  await assert.rejects(click(link), /Target changed/);
+  assert.deepEqual(log, []);
+
+  ctx.waitForCursor = async () => {};
+  submit.cancel = (event) => { if (event.type === 'mousedown') submit.formtarget = 'Result'; };
+  await assert.rejects(click(submit), /browsing targets/);
+  assert.deepEqual(log.map(({ event }) => event.type), ['pointerdown', 'mousedown']);
+});
+
+test('synthetic SVG clicks sign the effective namespaced HTTP(S) link destination', async (t) => {
+  const { ctx, doc, element, log } = fixture(t);
+  const xlink = 'http://www.w3.org/1999/xlink';
+  const attributes = new Map([['href', '/diagram']]);
+  const link = Object.assign(element('a'), {
+    namespaceURI: 'http://www.w3.org/2000/svg',
+    target: { animVal: '' },
+    getAttribute(name) { return name === 'href' ? this.plainHref ?? null : null; },
+    getAttributeNS(namespace, name) { return namespace === xlink ? attributes.get(name) ?? null : null; },
+    hasAttributeNS(namespace, name) { return this.getAttributeNS(namespace, name) !== null; },
+  });
+  link.href = { get animVal() { return link.plainHref ?? attributes.get('href'); } };
+  doc.elementFromPoint = () => link;
+  const click = () => commands['mouse-click'](['left', '-', '10', '10'], ctx);
+  const base = Object.assign(element('base'), { target: 'Preview' });
+  doc.querySelectorAll = () => [base];
+  await assert.rejects(click(), /browsing targets/);
+  assert.deepEqual(log, []);
+  base.target = '_self';
+  await click();
+  assert.equal(log.at(-1).event.type, 'click');
+  log.length = 0;
+  ctx.waitForCursor = async () => { attributes.set('href', '/legend'); };
+  await assert.rejects(click(), /Target changed/);
+  attributes.set('href', 'mailto:fixture@example.test');
+  await assert.rejects(click(), /Only HTTP\(S\)/);
+  ctx.waitForCursor = async () => {};
+  link.plainHref = '/diagram'; // SVG href takes precedence over xlink:href.
+  await click();
+  log.length = 0;
+  link.href = { animVal: '/other-diagram' };
+  await assert.rejects(click(), /Unsupported SVG/);
   assert.deepEqual(log, []);
 });
 
@@ -225,7 +309,7 @@ test('background scroll checks visibility, URL, deadline and hit before scrollin
   t.mock.method(Date, 'now', () => 100);
   location.href = href;
   const scroll = (deadline = 200) => interactionInPage(origin, 'overlay', 'apply',
-    { kind: 'wheel', dx: 0, dy: 12, start: null }, { href, deadline });
+    { kind: 'wheel', dx: 0, dy: 12, start: null }, { href, requireHidden: true, deadline });
   doc.hidden = false;
   assert.match(scroll().error, /activation or document changed/);
   doc.hidden = true;

@@ -14,7 +14,7 @@ The site you visit still receives your normal browsing activity, including actio
 
 VABU keeps active selections, session IDs, pending JavaScript requests and pending feedback in memory. Screenshot commands can write files to a path you choose or a local temporary directory; delete those files when you no longer need them. Tools calling VABU may independently retain its output. Other processes running as your operating-system user can access the local bridge while it runs.
 
-Use **Stop local bridge** to stop transfers, and use the browser’s extension settings to limit site access or disable the extension. Firefox asks for consent to the declared data categories at install, and its bridge starts only on request. Firefox screenshots additionally require a separate, revocable site grant.
+Use **Stop local bridge** to stop transfers, and use the browser’s extension settings to limit site access or disable the extension. Firefox asks for consent to the declared data categories at install. Automatic bridge startup is enabled by default and can be disabled per profile in the popup settings. Firefox screenshots additionally require a separate, revocable site grant.
 
 VABU’s use of information received from Google APIs adheres to the [Chrome Web Store User Data Policy](https://developer.chrome.com/docs/webstore/program-policies/policies#user-data), including the Limited Use requirements.
 

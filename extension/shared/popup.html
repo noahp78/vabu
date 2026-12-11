@@ -42,6 +42,18 @@
         <button id="bridge" type="button" disabled>Start local bridge</button>
       </section>
 
+      <section class="card" aria-labelledby="session-window-heading">
+        <h2 id="session-window-heading">Window for new sessions</h2>
+        <p id="session-window-state" class="hint"></p>
+        <button id="prefer-window" type="button" aria-describedby="session-window-state" disabled>Use this window for new sessions</button>
+        <button id="automatic-window" type="button" aria-describedby="session-window-state" disabled>Use automatic window selection</button>
+        <p id="session-window-status" role="status"></p>
+        <h3>Sessions in this window</h3>
+        <p id="window-sessions-state" class="hint"></p>
+        <ul id="window-sessions" aria-label="Sessions in this window"></ul>
+        <p id="window-sessions-status" class="hint" role="status"></p>
+      </section>
+
       <section class="card" aria-labelledby="feedback-heading">
         <h2 id="feedback-heading">Page feedback</h2>
         <p>Add comments to this page, then send them to the local VABU inbox.</p>
@@ -62,6 +74,12 @@
         <p>Socket: <button class="copy-value" id="copy-socket" type="button" title="Copy socket name" disabled><code id="effective-socket">Checking…</code></button></p>
         <p id="cli-hint" hidden>CLI: <button class="copy-value" id="copy-cli" type="button" title="Copy CLI command"><code id="cli-command"></code></button></p>
         <p class="hint" id="copy-status" role="status"></p>
+        <p><label class="checkbox-label">
+          <input id="autostart" type="checkbox" aria-describedby="autostart-hint autostart-status" disabled>
+          <span>Start local bridge automatically</span>
+        </label></p>
+        <p id="autostart-hint" class="hint">Per profile. Changes do not start or stop the bridge; enabling takes effect next browser session. Stopping suppresses automatic restart until then.</p>
+        <p id="autostart-status" class="hint" role="status"></p>
         <form id="socket-form">
           <label for="socket">Custom socket name <span class="optional">(optional)</span></label>
           <div class="socket-row"><input id="socket" name="socket" type="text" spellcheck="false" autocapitalize="off" aria-describedby="socket-hint socket-status" disabled><button id="socket-save" type="submit" disabled>Save</button></div>

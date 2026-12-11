@@ -58,6 +58,8 @@ test('native hosts bind only after configuration and route CLI calls to distinct
   const help = (await run('help')).stdout;
   assert.match(help, /instructions/);
   assert.match(help, /offline/);
+  assert.match(help, /Use tab-show only on request/);
+  assert.match(help, /fill, select-option, set-checked\) without eval/);
 
   const waiting = host();
   const firstFrame = waiting.next();

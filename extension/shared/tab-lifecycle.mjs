@@ -1,11 +1,70 @@
 import { hasHostAccess, webUrl } from './domains.js';
 
+const invalidWindow = 'Open the VABU popup in a normal, non-private browser window';
+
 function normalWindow(window) {
-  return window?.type === 'normal' && !window.incognito && Number.isInteger(window.id);
+  return window?.type === 'normal' && !window.incognito && Number.isInteger(window.id) && window.id >= 0;
+}
+
+async function isNormalWindow(api, id) {
+  const window = await api.windows.get(id).catch(() => null);
+  return normalWindow(window) && window.id === id;
+}
+
+export function windowPreferenceStatus(connection) {
+  if (connection?.online) return {
+    bridgeId: connection.windowPreferenceBridgeId, windowId: connection.preferredWindowId ?? null,
+  };
+}
+
+export async function listWindowSessions(api, currentBridge, { bridgeId, windowId }) {
+  const connection = currentBridge();
+  if (!connection?.online || bridgeId !== connection.windowPreferenceBridgeId) throw new Error('Local bridge changed; try again');
+  if (!Number.isInteger(windowId) || windowId < 0) throw new Error(invalidWindow);
+  let removed = false;
+  const onRemoved = id => { if (id === windowId) removed = true; };
+  api.windows.onRemoved.addListener(onRemoved);
+  try {
+    if (!await isNormalWindow(api, windowId) || removed) throw new Error(invalidWindow);
+    if (currentBridge() !== connection || !connection.online) throw new Error('Local bridge changed; try again');
+    return { sessions: [...connection.workspaces].filter(([, owner]) => owner.windowId === windowId)
+      .map(([sessionId, { name }]) => ({ sessionId, name })) };
+  } finally {
+    api.windows.onRemoved.removeListener(onRemoved);
+  }
+}
+
+export async function setPreferredWindow(api, currentBridge, { bridgeId, windowId }) {
+  const connection = currentBridge();
+  if (!connection?.online || bridgeId !== connection.windowPreferenceBridgeId) {
+    throw new Error('Local bridge changed or is not running; try again once connected');
+  }
+  if (windowId !== null && (!Number.isInteger(windowId) || windowId < 0)) throw new Error(invalidWindow);
+  const intent = connection.windowPreferenceIntent = Symbol();
+  function commit() {
+    if (currentBridge() !== connection || !connection.online) throw new Error('Local bridge changed; try again');
+    if (connection.windowPreferenceIntent !== intent) throw new Error('Window preference request superseded');
+    if (connection.busy) throw new Error('Wait for the current VABU command to finish, then try again');
+    if (windowId === null) delete connection.preferredWindowId;
+    else connection.preferredWindowId = windowId;
+    return { ok: true };
+  }
+  if (windowId === null) return commit();
+
+  let removed = false;
+  const onRemoved = id => { if (id === windowId) removed = true; };
+  api.windows.onRemoved.addListener(onRemoved);
+  try {
+    if (!await isNormalWindow(api, windowId) || removed) throw new Error(invalidWindow);
+    return commit();
+  } finally {
+    api.windows.onRemoved.removeListener(onRemoved);
+  }
 }
 
 export function forgetWorkspaceWindow(connection, id) {
   if (!connection) return;
+  if (connection.preferredWindowId === id) delete connection.preferredWindowId;
   for (const owner of [connection, ...connection.workspaces.values()]) {
     if (owner.windowId === id) delete owner.windowId;
     owner.groups.delete(id);
@@ -88,7 +147,7 @@ export function watchManagedGroup(api) {
   return { pin, clear };
 }
 
-export async function openBackgroundTab(api, owner, url, assertBridge, browserName) {
+export async function openBackgroundTab(api, _connection, owner, url, assertBridge, browserName) {
   const first = owner.windowId === undefined;
   if (first) {
     const window = await api.windows.getLastFocused({ windowTypes: ['normal'] }).catch(() => null);
@@ -102,9 +161,18 @@ export async function openBackgroundTab(api, owner, url, assertBridge, browserNa
   try {
     // Window IDs are stable for a browser session; onRemoved clears this anchor.
     assertBridge();
-    const tab = await api.tabs.create({ windowId, url: url.href, active: false });
+    let tab;
+    try {
+      tab = await api.tabs.create({ windowId, url: url.href, active: false });
+    } catch (error) {
+      // Only the workers' onRemoved handler clears a committed anchor. A failed
+      // window lookup cannot tell us whether it closed, so don't probe or reroute.
+      if (first || owner.windowId !== undefined) throw error;
+      assertBridge();
+      return openBackgroundTab(api, _connection, owner, url, assertBridge, browserName);
+    }
     assertBridge();
-    if (owner.windowId !== windowId || tab.windowId !== windowId) throw new Error('VABU work window changed');
+    if (owner.windowId !== windowId || tab.windowId !== windowId || tab.incognito) throw new Error('VABU work window changed');
     return tab;
   } catch (error) {
     if (first && owner.windowId === windowId) delete owner.windowId;

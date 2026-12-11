@@ -43,6 +43,7 @@ test('isolated Chromium: click parity, scroll, capture, dialogs, styles, eval un
   const scrollSteps = [];
   let scrollState, foregroundWheel;
   const submissions = [];
+  const navigations = [];
   const titles = [];
   const server = createServer((req, res) => {
     if (req.url === '/next') { polling = true; res.end(next); next = ''; }
@@ -50,9 +51,26 @@ test('isolated Chromium: click parity, scroll, capture, dialogs, styles, eval un
     else if (req.url.startsWith('/scroll-step/')) { scrollSteps.push(req.url.slice('/scroll-step/'.length)); res.end(); }
     else if (req.url.startsWith('/foreground-wheel/')) { foregroundWheel = req.url.split('/').slice(2); res.end(); }
     else if (req.url.startsWith('/submit/')) { submissions.push(req.url.split('/').slice(2)); res.end(); }
+    else if (req.url === '/navigate') {
+      res.setHeader('Content-Type', 'text/html');
+      res.end(`<!doctype html><title>Navigation fixture</title>
+        <a href="/nav-result/link">Follow fixture link</a>
+        <form action="/nav-result/form"><button>Submit navigation fixture</button></form>`);
+    }
+    else if (req.url.startsWith('/nav-result/')) {
+      navigations.push(new URL(req.url, 'http://127.0.0.1').pathname);
+      res.setHeader('Content-Type', 'text/html');
+      res.end('<title>Navigation destination</title>');
+    }
     else if (req.url === '/click') {
       res.setHeader('Content-Type', 'text/html');
-      res.end(`<!doctype html><title>Click fixture</title><form><button>Submit fixture</button></form><script>
+      res.end(`<!doctype html><title>Click fixture</title><form><button>Submit fixture</button></form>
+      <div role="button" aria-label="Closed shadow fixture"></div><script>
+        const host = document.querySelector('[role=button]');
+        const hiddenButton = document.createElement('button');
+        hiddenButton.textContent = 'Inside the shadow root';
+        hiddenButton.onclick = () => fetch('/order/closed-shadow-click');
+        host.attachShadow({ mode: 'closed' }).append(hiddenButton);
         const button = document.querySelector('button');
         let trusted;
         button.addEventListener('click', e => { trusted = e.isTrusted; });
@@ -358,8 +376,12 @@ test('isolated Chromium: click parity, scroll, capture, dialogs, styles, eval un
     const clickTab = await scoped('open', url + 'click');
     assert.equal(clickTab.active, false);
     await until(() => scoped('use', String(clickTab.tab)).catch(() => null));
-    const submitRef = await until(() => scoped('snapshot').then(({ controls }) =>
-      controls.find(({ name }) => name === 'Submit fixture')?.ref).catch(() => null));
+    const { controls: clickControls } = await until(() => scoped('snapshot').then(value =>
+      value.title === 'Click fixture' ? value : null).catch(() => null));
+    const shadowRef = clickControls.find(({ name }) => name === 'Closed shadow fixture').ref;
+    await assert.rejects(scoped('click', shadowRef), /Background click destination unsupported or changed/);
+    assert.ok(!orders.includes('closed-shadow-click'));
+    const submitRef = clickControls.find(({ name }) => name === 'Submit fixture').ref;
     assert.equal((await scoped('click', submitRef)).trusted, true);
     assert.deepEqual(await until(() => submissions[0]), ['true', 'true']);
     assert.equal((await scoped('tabs')).find(t => t.tab === clickTab.tab).active, false);
@@ -367,6 +389,21 @@ test('isolated Chromium: click parity, scroll, capture, dialogs, styles, eval un
     assert.equal((await scoped('tab-show', String(clickTab.tab))).active, true);
     assert.equal((await scoped('click', submitRef)).dispatched, true);
     assert.deepEqual(await until(() => submissions[1]), ['true', 'false']);
+
+    for (const [control, destination] of [['Follow fixture link', 'link'], ['Submit navigation fixture', 'form']]) {
+      const nav = await scoped('open', url + 'navigate');
+      assert.equal(nav.active, false);
+      await until(() => scoped('use', String(nav.tab)).catch(() => null));
+      const controlRef = await until(() => scoped('snapshot').then(({ controls }) =>
+        controls.find(({ name }) => name === control)?.ref).catch(() => null));
+      try {
+        assert.equal((await scoped('click', controlRef)).trusted, true);
+      } catch (error) {
+        assert.match(error.message, /Click dispatched but delivery or navigation could not be confirmed: .*Inspect before retrying/);
+      }
+      assert.ok(await until(() => navigations.includes(`/nav-result/${destination}`)));
+      assert.equal((await scoped('tabs')).find(t => t.tab === nav.tab).active, false);
+    }
     browser.kill();
     await browserEnded;
   } finally {
