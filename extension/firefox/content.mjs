@@ -1,5 +1,5 @@
 // Packaged as a classic isolated content script, with the shared page functions inlined.
-export function install(interactionInPage, inspectionPage, scopedSnapshotInPage, waitTextInPage, getElementInPage) {
+export function install(interactionInPage, inspectionPage, scopedSnapshotInPage, waitTextInPage, getElementInPage, viewportInPage) {
   if (window !== window.top || globalThis.vabuFirefoxInstalled) return;
   globalThis.vabuFirefoxInstalled = true;
   let active;
@@ -18,10 +18,23 @@ export function install(interactionInPage, inspectionPage, scopedSnapshotInPage,
     closeActive?.();
     active = port;
     let state;
+    let challenge;
+    let originalTitle, markedTitle, observer;
+    const title = () => document.title === markedTitle ? originalTitle : document.title;
+    function markTab() {
+      if (document.title === markedTitle) return;
+      originalTitle = document.title;
+      document.title = originalTitle ? '🟣 ' + originalTitle : '🟣';
+      markedTitle = document.title;
+    }
+    const witnessed = () => { challenge.seen = true; };
     const disconnect = closeActive = () => { clear(); port.disconnect(); };
     function clear() {
       if (active !== port) return;
       active = closeActive = undefined;
+      if (challenge) removeEventListener(challenge.name, witnessed);
+      observer?.disconnect();
+      if (document.title === markedTitle) document.title = originalTitle;
       state?.host.remove();
       delete globalThis.vabuCursorState;
       delete globalThis.vabuInspectionState;
@@ -56,12 +69,29 @@ export function install(interactionInPage, inspectionPage, scopedSnapshotInPage,
           transform: `translate(${innerWidth / 2 - 12}px, ${innerHeight / 2 - 12}px)` });
         host.attachShadow({ mode: 'closed' }).append(cursor);
         document.documentElement.append(host);
-        state = globalThis.vabuCursorState = { key, href, origin, host, cursor, title: () => document.title };
+        state = globalThis.vabuCursorState = { key, href, origin, host, cursor, title };
+        if (document.head) {
+          markTab();
+          observer = new MutationObserver(markTab);
+          observer.observe(document.head, { childList: true, subtree: true, characterData: true });
+        }
         return ok(true);
       }
       assertCurrent();
       switch (op) {
-        case 'title': return ok(document.title.slice(0, 200));
+        case 'armContext':
+          if (challenge) removeEventListener(challenge.name, witnessed);
+          challenge = { name: args[0], seen: false };
+          addEventListener(challenge.name, witnessed, { once: true });
+          return ok(true);
+        case 'checkContext': {
+          const seen = challenge?.name === args[0] && challenge.seen;
+          if (challenge) removeEventListener(challenge.name, witnessed);
+          challenge = undefined;
+          return ok(seen);
+        }
+        case 'viewportSize': return ok(viewportInPage(state.href, args[0]));
+        case 'title': return ok(title().slice(0, 200));
         case 'snapshot': {
           state.targets = Array.from(document.querySelectorAll(
             'a[href], button, input:not([type=hidden],[type=file]), select, textarea, summary, [contenteditable=true], [role=button], [role=link]'
@@ -69,7 +99,7 @@ export function install(interactionInPage, inspectionPage, scopedSnapshotInPage,
           const controls = state.targets.map((el, i) => ({ ref: `@r${i + 1}`, role: el.getAttribute('role') || el.localName,
             name: (el.getAttribute('aria-label') || el.labels?.[0]?.innerText || (el.isContentEditable ? '' : el.innerText)
               || el.getAttribute('placeholder') || '').trim().slice(0, 150) }));
-          return ok({ title: document.title.slice(0, 200), text: document.body?.innerText.trim().slice(0, 4000) ?? '', controls });
+          return ok({ title: title().slice(0, 200), text: document.body?.innerText.trim().slice(0, 4000) ?? '', controls });
         }
         case 'scopedSnapshot': return scopedSnapshotInPage(state.origin, state.key, ...args);
         case 'getElement': return getElementInPage(state.origin, state.key, ...args);
@@ -87,13 +117,13 @@ export function install(interactionInPage, inspectionPage, scopedSnapshotInPage,
           const previous = state.targets;
           try {
             state.targets = match.targets;
-            return interactionInPage(state.origin, state.key, phase, payload);
+            return interactionInPage(state.origin, state.key, phase, payload, undefined, true);
           } finally {
             if (hadTargets) state.targets = previous;
             else delete state.targets;
           }
         }
-        case 'interaction': return interactionInPage(state.origin, state.key, ...args);
+        case 'interaction': return interactionInPage(state.origin, state.key, args[0], args[1], undefined, true);
         case 'inspect': return inspectionPage(state.origin, state.key, ...args);
         case 'waitCursor': {
           if (document.hidden) return ok(false);

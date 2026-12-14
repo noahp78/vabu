@@ -19,7 +19,6 @@ test('Firefox named sessions isolate selection, ownership and safe group reuse',
   let windowId = 1;
   let granted = true;
   let unavailableWindow;
-  let navigateOnInteractionCommit = false;
   let native;
   globalThis.browser = {
     runtime: { id: 'fixture-extension', onMessage: event(), getURL: () => 'popup', getManifest: () => ({ version: '1.2.3' }), connectNative: () => native = {
@@ -91,10 +90,6 @@ test('Firefox named sessions isolate selection, ownership and safe group reuse',
           actions.push([tabId, 'disconnect']);
         }, postMessage({ id, op, args }) {
           actions.push([tabId, op]);
-          if (navigateOnInteractionCommit && op === 'interaction' && args[0] === 'commit') {
-            browser.tabs.onUpdated.fire(tabId, { status: 'loading' });
-            return;
-          }
           this.onMessage.fire({ id, result: { ok: true, value: op === 'snapshot' ? { tabId } : true } });
         } };
       },
@@ -159,6 +154,11 @@ test('Firefox named sessions isolate selection, ownership and safe group reuse',
     assert.equal(new Set([first.group, second.group, regular.group]).size, 3);
     assert.deepEqual(groups.get(first.group), { windowId: 1, title: 'Checkout', color: 'purple' });
     assert.equal(groups.get(regular.group).title, 'VABU');
+    await run('use', String(regular.tab));
+    assert.equal(groups.get(regular.group).title, 'VABU');
+    await run('release');
+    assert.equal(groups.get(regular.group).title, 'VABU');
+    actions.length = 0;
     // A manually moved foreign tab makes the old group unsafe to reuse.
     tabs.get(second.tab).groupId = first.group;
     windowId = 1;
@@ -265,8 +265,8 @@ test('Firefox named sessions isolate selection, ownership and safe group reuse',
     assert.equal((await open('--session', unopened.sessionId)).windowId, 2);
     assert.equal((await open('--session', automatic.sessionId)).windowId, 2);
     await run('use', String(second.tab));
-    navigateOnInteractionCommit = true;
-    await fails(/outcome indeterminate after dispatch: .*Inspect before retrying/, 'click', '1', '1');
+    await fails(/opened by VABU/, 'click', '1', '1');
+    browser.tabs.onUpdated.fire(second.tab, { status: 'loading' });
     assert.equal((await run('status')).tab, null);
     assert.deepEqual(await popup('stop'), { ok: true });
     assert.deepEqual(await popup('start'), { ok: true });

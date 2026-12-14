@@ -27,14 +27,6 @@ function popup(browser) {
   const channel = { onMessage: event(), onDisconnect: event(), postMessage(message) { decisions.push({ ...message }); } };
   const fixture = { select, state, actions, channel, decisions, copied, approvals: 0, failSave: false };
   const permissionActions = fixture.permissionActions = [];
-  const permissions = {
-    async contains() { return !!fixture.granted; },
-    request({ origins }) {
-      permissionActions.push(['request', origins.join()]);
-      return new Promise(resolve => { fixture.resolvePermission = value => resolve(fixture.granted = value); });
-    },
-    async remove({ origins }) { permissionActions.push(['remove', origins.join()]); fixture.granted = false; },
-  };
   const runtime = {
     async sendMessage(message) {
       actions.push({ ...message });
@@ -74,7 +66,7 @@ function popup(browser) {
     },
   };
   const windows = { async getCurrent() { return fixture.currentWindow; } };
-  runInNewContext(source, { defaultSocketNames, socketNameError, validSocketName, [browser === 'firefox' ? 'browser' : 'chrome']: { runtime, permissions, windows },
+  runInNewContext(source, { defaultSocketNames, socketNameError, validSocketName, [browser === 'firefox' ? 'browser' : 'chrome']: { runtime, windows },
     window: { close() { permissionActions.push(['close']); } },
     navigator: { clipboard: { async writeText(text) { copied.push(text); } } },
     document: { querySelector: select, createElement: element, createElementNS: element }, setTimeout(fn) { fixture.poll = fn; }, clearTimeout() {} });
@@ -290,27 +282,6 @@ test('Firefox popup saves only while stopped, refreshes status, and does not con
   assert.equal(select('#bridge-state').dataset.state, 'error');
   assert.equal(fixture.approvals, 0);
   assert.equal(select('#approval-status').textContent, '');
-});
-
-test('trusted Firefox click requests permission before closing the toolbar popup', async () => {
-  const firefox = popup('firefox');
-  const chrome = popup('chrome');
-  await setImmediate();
-  assert.equal(chrome.select('#screenshots').hidden, true);
-  await chrome.select('#screenshot-permission').click({ isTrusted: true });
-  assert.deepEqual(chrome.permissionActions, []);
-  assert.equal(firefox.select('#screenshots').hidden, false);
-  const button = firefox.select('#screenshot-permission');
-  await button.click({ isTrusted: false });
-  assert.deepEqual(firefox.permissionActions, []);
-  const pending = button.click({ isTrusted: true });
-  assert.deepEqual(firefox.permissionActions, [['request', '<all_urls>'], ['close']]);
-  firefox.resolvePermission(true);
-  await pending;
-  assert.equal(button.textContent, 'Revoke screenshot access');
-  await button.click({ isTrusted: true });
-  assert.equal(button.textContent, 'Enable screenshots');
-  assert.deepEqual(firefox.permissionActions, [['request', '<all_urls>'], ['close'], ['remove', '<all_urls>']]);
 });
 
 test('page feedback starts only via a trusted click on a connected popup', async () => {

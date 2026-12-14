@@ -1,5 +1,29 @@
 import { hasHostAccess, webUrl } from './domains.js';
 
+async function ownedGroup(api, id, ownedTabs) {
+  const tabs = await api.tabs.query({ groupId: id });
+  return tabs.length > 0 && tabs.every(({ id }) => ownedTabs.has(id));
+}
+
+export async function groupNewTab(api, tab, workspace, connection) {
+  if (!api.tabs.group || !api.tabGroups) return null;
+  const index = workspace?.groups ?? connection.groups;
+  const title = workspace?.name ?? 'VABU';
+  const groupId = index.get(tab.windowId);
+  if (groupId !== undefined) {
+    const group = await api.tabGroups.get(groupId).catch(() => null);
+    if (group?.windowId === tab.windowId && group.title === title) {
+      if (await ownedGroup(api, groupId, workspace?.tabs ?? workspace?.ownedTabs ?? connection.ownedTabs)) {
+        return api.tabs.group({ groupId, tabIds: [tab.id] });
+      }
+    }
+  }
+  const id = await api.tabs.group({ createProperties: { windowId: tab.windowId }, tabIds: [tab.id] });
+  await api.tabGroups.update(id, { color: 'purple', title });
+  index.set(tab.windowId, id);
+  return id;
+}
+
 const invalidWindow = 'Open the VABU popup in a normal, non-private browser window';
 
 function normalWindow(window) {

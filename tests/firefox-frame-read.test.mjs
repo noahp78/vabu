@@ -20,7 +20,7 @@ test('Firefox binds frame reads and screenshots to the owned, selected document 
   const nav = Object.fromEntries(navigationEvents.map((name) => [name, event()]));
   let legacy = true, childGranted = true, owners = true, afterRead, wrongResultId, native;
   const injected = [];
-  let ownedSelection = true, captureGrant = false, captureCalls = 0, onCapture, onProbe, badJpeg = false;
+  let ownedSelection = true, matched, wrongProfile = false, viewport, captureCalls = 0, onCapture, onProbe, badJpeg = false;
   let active = false, activeTabId = 2, feedbackToken;
   const styleRef = `@i${crypto.randomUUID()}:1`;
   let selectionKey, rootGranted = true, styleCalls = 0, afterStyle;
@@ -36,13 +36,37 @@ test('Firefox binds frame reads and screenshots to the owned, selected document 
     runtime: { id: 'vabu-test', onMessage: event(), getURL: () => 'popup', connectNative: () => native = {
       onMessage: event(), onDisconnect: event(), disconnect() {}, postMessage(message) {
         if (message.type === 'configure') queueMicrotask(() => this.onMessage.fire({ ready: true, socketName: 'firefox-default' }));
-        else this.reply = message;
+        else if (message.type === 'bidi') {
+          const { method, params, requestId } = message;
+          let result;
+          if (method === 'contextsForUrl') {
+            assert.equal(params.href, top.url);
+            result = ['other', 'owned'];
+          } else if (method === 'probeContext') {
+            matched = !wrongProfile && params.context === 'owned' && params.nonce;
+            result = true;
+          } else {
+            assert.equal(params.context, 'owned');
+            if (method === 'browsingContext.setViewport') {
+              viewport = params.viewport;
+              result = { unconfirmed: true };
+            } else {
+              assert.equal(method, 'browsingContext.captureScreenshot');
+              const png = params.format.type === 'image/png';
+              assert.deepEqual(params.format, png ? { type: 'image/png' } : { type: 'image/jpeg', quality: 0.8 });
+              captureCalls++;
+              onCapture?.();
+              result = { data: png ? 'iVBORw0KGgo=' : badJpeg ? 'bad' : '/9j/2Q==' };
+            }
+          }
+          queueMicrotask(() => this.onMessage.fire({ type: 'bidi', requestId, result }));
+        } else this.reply = message;
       },
     } },
     storage: { local: { async get() { return { ...storage }; }, async set(settings) { Object.assign(storage, settings); } }, session: { async set() {} } },
     action: { async setBadgeText() {}, async setIcon() {} },
     permissions: { onRemoved: event(), async contains({ origins }) {
-      return origins.every((origin) => origin === '<all_urls>' ? captureGrant : origin.includes('child.example') ? childGranted : rootGranted);
+      return origins.every(origin => origin.includes('child.example') ? childGranted : rootGranted);
     } },
     windows: { async getLastFocused() { return { id: 1, type: 'normal' }; } },
     webNavigation: Object.assign(nav, {
@@ -72,19 +96,12 @@ test('Firefox binds frame reads and screenshots to the owned, selected document 
         assert.deepEqual(options, { active: true, currentWindow: true });
         return [tab(activeTabId)];
       },
-      async captureTab(id, options) {
-        assert.equal(id, 2);
-        assert.deepEqual(options, options.format === 'png' ? { format: 'png' } : { format: 'jpeg', quality: 80 });
-        captureCalls++;
-        onCapture?.();
-        if (options.format === 'png') return 'data:image/png;base64,iVBORw0KGgo=';
-        return badJpeg ? 'data:image/png;base64,/9j/2Q==' : 'data:image/jpeg;base64,/9j/2Q==';
-      },
+      captureTab: assert.fail,
       connect(id, details) {
         assert.deepEqual(details, { name: 'vabu-selected-document', ...(legacy || !ownedSelection ? { frameId: 0 } : { documentId: top.documentId }) });
         return { onMessage: event(), onDisconnect: event(), disconnect() {}, postMessage({ id, op, args }) {
           if (op === 'init') selectionKey = args[2];
-          const value = op === 'inspect' ? { count: 1, items: [{ ref: styleRef }] } : undefined;
+          const value = op === 'viewportSize' ? viewport ?? { width: 900, height: 600 } : op === 'checkContext' ? args[0] === matched : op === 'inspect' ? { count: 1, items: [{ ref: styleRef }] } : undefined;
           this.onMessage.fire({ id, result: { ok: true, value } });
         } };
       },
@@ -131,7 +148,7 @@ test('Firefox binds frame reads and screenshots to the owned, selected document 
           afterStyle?.();
           result = { ok: true, value: { styles: { color: 'rgb(0, 0, 0)' } } };
         } else {
-          assert.equal(frame.frameId, 4);
+          assert.equal(frame.frameId, child.frameId);
           assert.deepEqual(args[4], { parentHref: top.url, href: frame.url });
           result = { ok: true, value: true };
         }
@@ -368,11 +385,19 @@ test('Firefox binds frame reads and screenshots to the owned, selected document 
     assert.deepEqual(await run(...scoped, 'frames'), []);
     const oldChildUrl = child.url;
     child.url = new URL('direct', top.url).href;
-    assert.deepEqual(await run(...scoped, 'frames'), [{ frameId: 4, documentId: child.documentId }]);
-    const frameTerms = ['--frame', '4', child.documentId];
+    frames.delete(4);
+    child.frameId = 32212254721;
+    frames.set(child.frameId, child);
+    assert.deepEqual(await run(...scoped, 'frames'), [{ frameId: child.frameId, documentId: child.documentId }]);
+    const frameTerms = ['--frame', String(child.frameId), child.documentId];
     assert.deepEqual(await run(...scoped, 'inspect-wait', ...frameTerms, 'load', '1000'), { event: 'load' });
-    frames.set(4, { ...child, documentId: 'reloaded-same-frame-and-url' });
+    assert.equal(await run(...scoped, 'inspect-query', ...frameTerms, '{"css":"button"}'), true);
+    assert.equal(await run(...scoped, 'inspect-element', ...frameTerms, '{"css":"button"}'), true);
+    assert.equal(await run(...scoped, 'inspect-click', ...frameTerms, styleRef), true);
+    frames.set(child.frameId, { ...child, documentId: 'reloaded-same-frame-and-url' });
     await reject(/Cannot verify/, ...scoped, 'inspect-element', ...frameTerms, '{"css":"button"}');
+    frames.delete(child.frameId);
+    child.frameId = 4;
     frames.set(4, child);
     child.url = oldChildUrl;
     const popup = { url: 'popup', id: 'vabu-test' };
@@ -403,13 +428,14 @@ test('Firefox binds frame reads and screenshots to the owned, selected document 
     const capture = [...scoped, 'screenshot'];
     const reselect = () => run(...scoped, 'use', '2');
     await reject(/Select a tab for this VABU session/, 'screenshot');
-    await reject(/Enable Firefox screenshots/, ...capture);
+    wrongProfile = true;
+    await reject(/Cannot match/, ...capture);
     assert.equal(captureCalls, 0);
-    captureGrant = true;
-    const captureTab = browser.tabs.captureTab;
-    delete browser.tabs.captureTab;
-    await reject(/tab-ID capture is unavailable/, ...capture);
-    browser.tabs.captureTab = captureTab;
+    wrongProfile = false;
+    assert.deepEqual(await run(...scoped, 'viewport', '390', '844'), { width: 390, height: 844 });
+    assert.deepEqual(viewport, { width: 390, height: 844 });
+    assert.deepEqual(await run(...scoped, 'viewport', 'reset'), { reset: true });
+    assert.equal(viewport, null);
     assert.equal(await run(...capture), '/9j/2Q==');
     const options = JSON.stringify({ format: 'png', ifChanged: true });
     assert.deepEqual(await run(...capture, options), { format: 'png', changedRatio: 1, data: 'iVBORw0KGgo=' });
@@ -417,10 +443,10 @@ test('Firefox binds frame reads and screenshots to the owned, selected document 
     badJpeg = true;
     await reject(/Invalid or oversized JPEG/, ...capture);
     badJpeg = false;
-    onCapture = () => { captureGrant = false; }; // Recheck even if no notification has arrived.
-    await reject(/Enable Firefox screenshots/, ...capture);
-    captureGrant = true;
-    onCapture = () => browser.permissions.onRemoved.fire({ origins: ['<all_urls>'] });
+    onCapture = () => { rootGranted = false; };
+    await reject(/Cannot verify/, ...capture);
+    rootGranted = true;
+    onCapture = () => browser.permissions.onRemoved.fire({ origins: ['https://parent.example/*'] });
     await reject(/Cannot verify/, ...capture); // Revoked and restored before the post-check.
     await reselect();
     onCapture = () => frames.set(0, { ...top, documentId: 'replacement-top' });
@@ -433,14 +459,14 @@ test('Firefox binds frame reads and screenshots to the owned, selected document 
     assert.equal(captureCalls, previousCalls);
     await reselect();
     let probes = 0;
-    onProbe = () => { if (++probes === 2) nav.onBeforeNavigate.fire({ tabId: 2, frameId: 0 }); };
+    onProbe = () => { if (++probes === 3) nav.onBeforeNavigate.fire({ tabId: 2, frameId: 0 }); };
     await reject(/Cannot verify/, ...capture); // Transient change during final verification.
     assert.equal(captureCalls, previousCalls + 1);
     await reselect();
     probes = 0;
-    onProbe = () => { if (++probes === 2) captureGrant = false; };
-    await reject(/Cannot verify/, ...capture); // Grant lost during the final document probe, without an event.
-    captureGrant = true;
+    onProbe = () => { if (++probes === 3) rootGranted = false; };
+    await reject(/Cannot verify/, ...capture);
+    rootGranted = true;
     onProbe = undefined;
     await run(...scoped, 'release');
     await reject(/opened by VABU/, ...capture);
@@ -454,10 +480,10 @@ test('Firefox binds frame reads and screenshots to the owned, selected document 
   }
 });
 
-test('Firefox declares all-sites screenshot access only as an optional host permission', async () => {
+test('Firefox does not request all-sites screenshot access', async () => {
   const manifest = JSON.parse(await readFile(new URL('../extension/firefox/manifest.json', import.meta.url), 'utf8'));
   assert.ok(manifest.permissions.includes('webNavigation'));
-  assert.deepEqual(manifest.optional_host_permissions, ['<all_urls>']);
+  assert.ok(!manifest.optional_host_permissions?.includes('<all_urls>'));
   assert.ok(![...manifest.permissions, ...manifest.host_permissions, ...(manifest.optional_permissions ?? [])].includes('<all_urls>'));
   for (const permission of ['debugger', 'activeTab']) assert.ok(!manifest.permissions.includes(permission));
 });

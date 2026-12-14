@@ -34,6 +34,8 @@ See [store submission](store-submission.md) for listing copy, permission justifi
 
 For the live Linux Chromium tests, set `VABU_TEST_CHROMIUM` to the absolute path of a Chromium or Chrome binary and run the same suite. The tests stage an extension and create a temporary headless profile, loopback fixture, native host and private socket. A skipped live fixture is not browser verification.
 
+Set `VABU_TEST_FIREFOX` to an absolute Firefox binary path to run the Linux BiDi fixture in an isolated profile. It uses a temporary add-on, HOME, socket and loopback debugging port.
+
 For Firefox, load the staged manifest temporarily in a disposable Developer Edition profile with a disposable HOME, and verify automatic startup and that you can stop and manually start the actual native bridge from the popup. Use a loopback fixture; see the [Firefox smoke test](firefox.md#live-smoke-test). Keep signed-package installation and older browser versions distinct from development smoke tests.
 
 ## Trust boundaries

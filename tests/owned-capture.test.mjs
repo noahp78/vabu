@@ -28,6 +28,26 @@ test('captures the selected tab viewport once and closes the guard', async () =>
   assert.deepEqual(s.counts(), [1, 1]);
 });
 
+test('a stalled capture requests a guarded repaint without repeating the screenshot', async () => {
+  const s = setup();
+  const { promise, resolve } = Promise.withResolvers();
+  let requests = 0, checks = 0;
+  const data = await captureOwnedViewport({ ...s.options,
+    createGuard: async () => ({
+      assertValid() { checks++; },
+      requestPaint() {
+        assert.equal(checks, 2);
+        resolve({ data: '/9j/AAAA' });
+      },
+      close() {},
+    }),
+    sendCommand() { requests++; return promise; },
+  });
+  assert.equal(data, '/9j/AAAA');
+  assert.equal(requests, 1);
+  assert.equal(checks, 3);
+});
+
 test('PNG capture keeps the same tab-scoped viewport guard and omits JPEG quality', async () => {
   const s = setup();
   const png = 'iVBORw0KGgo=';

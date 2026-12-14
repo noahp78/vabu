@@ -68,9 +68,10 @@ test('named sessions group their own tabs and reject commands targeting another 
       },
     },
     scripting: { async executeScript({ args, target, func }) {
-      pageActions.push([target.tabId, args[3]]);
-      if (['click', 'findClick'].includes(args[3])) { clickMotion.push(args[6]); afterPreview?.(); }
-      if (args[3] === 'type') onTypeCheck?.();
+      const operation = args[2];
+      pageActions.push([target.tabId, operation]);
+      if (['click', 'findClick'].includes(operation)) { clickMotion.push(args[5]); afterPreview?.(); }
+      if (operation === 'type') onTypeCheck?.();
       const documentId = `document-${target.tabId}`;
       if (func.name === 'interactionInPage') {
         assert.deepEqual(target.documentIds, [documentId]);
@@ -83,16 +84,16 @@ test('named sessions group their own tabs and reject commands targeting another 
           await onScrollScript?.();
         }
       }
-      if (['click', 'findClick', 'confirmClick', 'clickReceipt', 'scroll', 'waitCursor', 'type', 'move', 'hover'].includes(args[3])) {
+      if (['click', 'findClick', 'confirmClick', 'clickReceipt', 'scroll', 'waitCursor', 'type', 'move', 'hover'].includes(operation)) {
         assert.deepEqual(target.documentIds, [documentId]);
       }
-      if (args[3] === 'confirmClick' && !tabs.get(target.tabId).active) {
-        assert.equal(args[5], true);
-        assert.equal(args[6], tabs.get(target.tabId).url);
+      if (operation === 'confirmClick' && !tabs.get(target.tabId).active) {
+        assert.equal(args[4], true);
+        assert.equal(args[5], tabs.get(target.tabId).url);
       }
       const value = args[2] === 'uniqueControl' ? { ref: '@r1' }
-        : ['click', 'findClick', 'scroll', 'move', 'hover'].includes(args[3]) || args[3]?.kind === 'move' ? { x: 10, y: 10 }
-        : args[3] !== 'waitCursor' || visible;
+        : ['click', 'findClick', 'scroll', 'move', 'hover'].includes(operation) || args[3]?.kind === 'move' ? { x: 10, y: 10 }
+        : operation !== 'waitCursor' || visible;
       return [{ frameId: 0, documentId, result: args.length === 1 ? true : { ok: true, value } }];
     } },
     tabs: {

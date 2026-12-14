@@ -15,10 +15,11 @@ import { captureOwnedViewport } from './owned-capture.mjs';
 import { captureOptions, captureResponse } from '../shared/capture-jpeg.mjs';
 import { createOwnedDialog } from './owned-dialog.mjs';
 import { feedbackCount, handleFeedback, invalidateFeedback, listFeedback, takeFeedback } from '../shared/feedback.mjs';
-import { forgetWorkspaceWindow, listWindowSessions, manageOwnedTab, openBackgroundTab, setPreferredWindow, watchManagedGroup, windowPreferenceStatus } from '../shared/tab-lifecycle.mjs';
+import { forgetWorkspaceWindow, groupNewTab, listWindowSessions, manageOwnedTab, openBackgroundTab, setPreferredWindow, watchManagedGroup, windowPreferenceStatus } from '../shared/tab-lifecycle.mjs';
 import { browserInstructions } from '../shared/browser-instructions.mjs';
 import { createEvalApproval } from '../shared/eval.mjs';
 import { navigationTiming } from '../shared/navigation-timing.mjs';
+import { parseViewport, viewportInPage } from '../shared/viewport.mjs';
 
 const adapterCommands = { __proto__: null, ...interaction, ...inspection, ...integrations, ...elementCommands, ...waitCommands, ...scopedCommands, ...findCommands };
 for (const verb of ['url', 'tab-info', 'session-start', 'session-handoff', 'session-restore', ...browserWideCommands]) {
@@ -33,8 +34,6 @@ let bridgeTransition = Promise.resolve();
 let bridgeIntent = 0;
 let session;
 let detaching = Promise.resolve();
-const idleGroupTitle = 'VABU';
-const activeGroupTitle = 'VABU actief';
 const approvalLifetime = 60_000;
 const popupUrl = chrome.runtime.getURL('shared/popup.html');
 const evalApproval = createEvalApproval(chrome);
@@ -127,47 +126,15 @@ chrome.runtime.onConnect?.addListener((port) => {
   showApproval();
 });
 
-async function ownedGroup(id, ownedTabs) {
-  const tabs = await chrome.tabs.query({ groupId: id });
-  return tabs.length > 0 && tabs.every(({ id }) => ownedTabs.has(id));
-}
-
-async function groupNewTab(tab, workspace, connection) {
-  const index = workspace?.groups ?? connection.groups;
-  const title = workspace?.name ?? idleGroupTitle;
-  const groupId = index.get(tab.windowId);
-  if (groupId !== undefined) {
-    const group = await chrome.tabGroups.get(groupId).catch(() => null);
-    if (group?.windowId === tab.windowId && (workspace ? group.title === title : [title, activeGroupTitle].includes(group.title))) {
-      if (await ownedGroup(groupId, workspace?.tabs ?? connection.ownedTabs)) {
-        return chrome.tabs.group({ groupId, tabIds: [tab.id] });
-      }
-    }
-  }
-  const id = await chrome.tabs.group({ createProperties: { windowId: tab.windowId }, tabIds: [tab.id] });
-  await chrome.tabGroups.update(id, { color: 'purple', title });
-  index.set(tab.windowId, id);
-  return id;
-}
-
-async function renameGroup(id, from, to, ownedTabs) {
-  const group = await chrome.tabGroups.get(id);
-  if (group.title !== from || !await ownedGroup(id, ownedTabs)) return false;
-  await chrome.tabGroups.update(id, { title: to });
-  return true;
-}
-
 function detach(s) {
   if (!s || session !== s) return detaching;
   session = undefined;
   invalidateOwnedDocument(s);
   clearApproval();
   detaching = (async () => {
-    // A modal can block the cleanup injection. Still release the debugger and
-    // group through this single teardown path.
+    // A modal can block the cleanup injection. Still release the debugger.
     if (s.documentId && !s.modalOpen) await page(s, 'clear').catch(() => {});
     await chrome.debugger.detach({ tabId: s.id }).catch(() => {});
-    if (await s.groupMarked) await renameGroup(s.groupId, activeGroupTitle, idleGroupTitle, s.ownedTabs).catch(() => {});
   })();
   return detaching;
 }
@@ -473,7 +440,7 @@ async function page(s, operation, ...args) {
     if (session !== s) throw new Error('Tab is no longer authorized');
   }
   const [injection] = await chrome.scripting.executeScript({
-    target, world: 'ISOLATED', func: inPage, args: [s.origin, s.overlayKey, !s.inManagedGroup, operation, ...args],
+    target, world: 'ISOLATED', func: inPage, args: [s.origin, s.overlayKey, operation, ...args],
   });
   if (operation !== 'clear') {
     if (session !== s) {
@@ -505,7 +472,7 @@ async function waitForCursor(wait) {
 }
 
 // Runs in the extension's isolated world in the main document, not in site JS.
-function inPage(origin, key, markTitle, operation, arg, y, animate = true, findTicket) {
+function inPage(origin, key, operation, arg, y, animate = true, findTicket) {
   const fail = (error) => ({ error });
   const ok = (value) => ({ ok: true, value });
   if (window !== window.top || location.origin !== origin) return fail('Page changed origin or frame; authorize it again');
@@ -560,7 +527,7 @@ function inPage(origin, key, markTitle, operation, arg, y, animate = true, findT
       markedTitle = document.title;
     };
     const observer = new MutationObserver(markTab);
-    if (markTitle && document.head) {
+    if (document.head) {
       markTab();
       observer.observe(document.head, { childList: true, subtree: true, characterData: true });
     }
@@ -920,7 +887,7 @@ async function runAdapter(connection, verb, args) {
     tabId: s?.id, origin: s?.origin, assertBridge, assertCurrent,
     browser: chrome, sessionState: connection.sessionState,
     releaseSelection: async () => { await assertCurrent(); await detach(s); },
-    waitForCursor: () => waitForCursor(async () => unwrap(await inject(inPage, s.overlayKey, !s.inManagedGroup, 'waitCursor'))),
+    waitForCursor: () => waitForCursor(async () => unwrap(await inject(inPage, s.overlayKey, 'waitCursor'))),
     page: async (operation, ...params) => {
       if (operation === 'interaction') return unwrap(await inject(interactionInPage, s.overlayKey, ...params));
       if (operation === 'scopedSnapshot') return unwrap(await inject(scopedSnapshotInPage, s.overlayKey, ...params));
@@ -953,7 +920,7 @@ async function runAdapter(connection, verb, args) {
   };
   if (verb === 'title') {
     if (args.length) throw new Error('Invalid command arguments');
-    return unwrap(await inject(inPage, s?.overlayKey, !s?.inManagedGroup, 'title'));
+    return unwrap(await inject(inPage, s?.overlayKey, 'title'));
   }
   if (verb === 'wait' && args[0] === '--url') {
     assertBridge();
@@ -1028,9 +995,9 @@ async function inputScope(connection, s, action, assertBefore = () => {}) {
     return chrome.debugger.sendCommand({ tabId: s.id }, method, params);
   };
   return { mode, url, inject, verifyDocument, assertCurrent,
-    page: (...args) => inject(inPage, s.overlayKey, !s.inManagedGroup, ...args),
+    page: (...args) => inject(inPage, s.overlayKey, ...args),
     mouse: params => send('Input.dispatchMouseEvent', params),
-    type: (text, token) => send('Input.insertText', { text }, () => inject(inPage, s.overlayKey, !s.inManagedGroup, 'confirmType', token)),
+    type: (text, token) => send('Input.insertText', { text }, () => inject(inPage, s.overlayKey, 'confirmType', token)),
   };
 }
 
@@ -1185,6 +1152,39 @@ async function runDebug(connection, verb, args, setBeforeReply) {
   return { recording: true };
 }
 
+async function runViewport(connection, args, setBeforeReply) {
+  const size = parseViewport(args);
+  const s = requireOwnedSelection(connection);
+  const scope = ownedDocumentScope(connection, s);
+  scope.parent.url = (await chrome.tabs.get(s.id)).url;
+  const measure = async finish => {
+    await scope.verify();
+    scope.assertCurrent();
+    const { documentId, url } = scope.parent;
+    const [frame] = await chrome.scripting.executeScript({
+      target: { tabId: s.id, documentIds: [documentId] }, world: 'ISOLATED',
+      func: viewportInPage, args: [url, finish],
+    });
+    scope.assertCurrent();
+    if (frame?.documentId !== documentId || frame.frameId !== 0 || !frame.result) {
+      throw new Error('Cannot verify Chromium viewport');
+    }
+    return frame.result;
+  };
+  await measure(false);
+  scope.assertCurrent();
+  // Resizing the backing surface can leave a hidden tab stuck at the first
+  // override even after clearDeviceMetricsOverride. Change only the layout.
+  await chrome.debugger.sendCommand({ tabId: s.id }, size ? 'Emulation.setDeviceMetricsOverride' : 'Emulation.clearDeviceMetricsOverride',
+    size ? { ...size, deviceScaleFactor: 0, mobile: false, dontSetVisibleSize: true } : {});
+  const measured = await measure(true);
+  if (size && (size.width !== measured.width || size.height !== measured.height)) {
+    throw new Error('Chromium did not apply the requested viewport. Check the layout before retrying.');
+  }
+  setBeforeReply(scope.verify, scope.assertCurrent);
+  return size ?? { reset: true };
+}
+
 async function runCapture(connection, args, setBeforeReply) {
   const options = captureOptions(args);
   const s = requireOwnedSelection(connection);
@@ -1195,7 +1195,25 @@ async function runCapture(connection, args, setBeforeReply) {
     tabId: s.id, ...options,
     createGuard: async () => {
       scope.parent.url = (await chrome.tabs.get(s.id)).url;
-      return { assertValid: scope.verify, close() {} }; // No per-request listeners to remove.
+      return {
+        assertValid: scope.verify,
+        close() {},
+        requestPaint() {
+          scope.assertCurrent();
+          return chrome.scripting.executeScript({
+            target: { tabId: s.id, documentIds: [scope.parent.documentId] }, world: 'ISOLATED',
+            func: (key, href) => {
+              const state = globalThis.vabuCursorState;
+              if (!document.hidden || location.href !== href || state?.key !== key || !state.host.isConnected) return;
+              // Invalidate paint only inside VABU's closed shadow root. A
+              // transparent outline changes neither pixels nor page layout.
+              const style = state.cursor.style;
+              style.outline = style.outline ? '' : '1px solid transparent';
+            },
+            args: [s.overlayKey, scope.parent.url],
+          });
+        },
+      };
     },
     sendCommand: (target, method, params) => {
       scope.assertCurrent();
@@ -1376,7 +1394,7 @@ async function command(connection, args, setBeforeReply) {
     assertBridge();
     connection.ownedTabs.add(tab.id);
     workspace?.tabs.add(tab.id);
-    const group = await groupNewTab(tab, workspace, connection).catch((error) => {
+    const group = await groupNewTab(chrome, tab, workspace, connection).catch((error) => {
       if (workspace) throw new Error(`Tab ${tab.id} opened, but grouping failed: ${error.message}`);
       return null;
     });
@@ -1399,7 +1417,7 @@ async function command(connection, args, setBeforeReply) {
     }
     await detach(session);
     if (bridge !== connection) throw new Error('Bridge stopped');
-    const { ownedTabs, groups } = connection;
+    const { ownedTabs } = connection;
     let request;
     if (!ownedTabs.has(id)) {
       // A URL can survive a reload; do not probe by injecting into an unapproved tab.
@@ -1432,14 +1450,10 @@ async function command(connection, args, setBeforeReply) {
       if (request) await checkApproval(request);
       const userDocument = request && { id, origin: request.origin, url: request.url, documentId: request.documentId };
       if (request) clearApproval('used');
-      s = session = { id, workspace, origin: info.origin, overlayKey: crypto.randomUUID(), ownedTabs,
+      s = session = { id, workspace, origin: info.origin, overlayKey: crypto.randomUUID(),
         userDocument, windowId: tab.windowId, groupId: tab.groupId, documentId: userDocument?.documentId };
       await cdp(s, 'Page.enable');
       await checkedTab(s);
-      if (!userDocument && !workspace && groups.get(tab.windowId) === s.groupId) {
-        s.groupMarked = renameGroup(s.groupId, idleGroupTitle, activeGroupTitle, ownedTabs).catch(() => false);
-        s.inManagedGroup = await s.groupMarked;
-      }
       s.ready = true;
       // A loading tab may not have a document yet; onUpdated marks the tab when it does.
       if (userDocument) await page(s, 'show');
@@ -1467,6 +1481,7 @@ async function command(connection, args, setBeforeReply) {
   if (verb === 'eval') return runEval(connection, args.slice(1), setBeforeReply);
   if (verb === 'console' || verb === 'js') return runDebug(connection, verb, args.slice(1), setBeforeReply);
   if (verb === 'screenshot') return runCapture(connection, args.slice(1), setBeforeReply);
+  if (verb === 'viewport') return runViewport(connection, args.slice(1), setBeforeReply);
   if (verb === 'get' && a === 'styles') return runStyles(connection, args.slice(2), setBeforeReply);
   if (verb === 'inspect-dialog') return runDialog(connection, args.slice(1), setBeforeReply);
   if (verb === 'title' || Object.hasOwn(adapterCommands, verb)) return runAdapter(connection, verb, args.slice(1));
