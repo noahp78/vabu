@@ -67,7 +67,12 @@ function frameArg(args) {
   if (typeof args[2] !== 'string' || !/^[a-zA-Z\d_-]{16,80}$/.test(args[2])) {
     throw new Error('Frame scope requires a current document ID');
   }
-  return [positive(args[1], 2147483647, 'frame ID'), args[2], args.slice(3)];
+  const frame = args[1];
+  const frameId = Number(frame);
+  if (typeof frame !== 'string' || !/^\d{1,16}$/.test(frame) || !Number.isSafeInteger(frameId) || frameId < 1) {
+    throw new Error('Invalid frame ID');
+  }
+  return [frameId, args[2], args.slice(3)];
 }
 
 function requireCapability(target, name) {
