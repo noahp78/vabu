@@ -47,7 +47,6 @@ button:focus-visible, input:focus-visible, select:focus-visible { outline: 3px s
 #window-sessions li button svg { inline-size: 16px; block-size: 16px; fill: none; stroke: currentColor;
   stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
 #feedback-notes .note { white-space: pre-wrap; }
-#screenshot-permission { margin-top: 8px; }
 .actions, .socket-row { display: flex; gap: 8px; margin-top: 6px; }
 .actions button { flex: 1; }
 label { display: block; font-weight: 700; margin-top: 10px; }

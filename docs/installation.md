@@ -1,5 +1,7 @@
 # Install and configure
 
+For Firefox automation, **update both the native host and the extension**. Use Firefox 153+ and start a fresh instance with `firefox --remote-debugging-port 9222` before loading the add-on. An already-running instance won't pick up the flag. For a different port, launch Firefox with e.g. `VABU_BIDI_PORT=9223 firefox --remote-debugging-port 9223` so its native host inherits the same port. Use a different port per profile. Prefer a dedicated profile and keep the port on loopback: any local client with access to it could control the whole profile. See [Firefox BiDi](firefox.md#webdriver-bidi).
+
 VABU supports Linux and macOS with Node.js 22 or newer. Chrome and Chromium require version 124 or newer. See [Firefox](firefox.md) for version and signing limits. Use a matching release for initial installation. Browser instructions ship with the extension; new browser-side commands need no CLI or native-host update when the bridge protocol and any required client-side options are unchanged.
 
 ## Install from a release

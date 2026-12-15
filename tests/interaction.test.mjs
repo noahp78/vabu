@@ -273,6 +273,17 @@ test('mouse button masks, modifiers, and double click detail are distinct', asyn
   ]);
 });
 
+test('Firefox checks the integer pixels used for BiDi drag and wheel input', (t) => {
+  const { doc, element, button } = fixture(t);
+  const frame = element('iframe');
+  const plan = payload => interactionInPage(origin, 'overlay', payload.kind === 'drag' ? 'preview' : 'apply', payload, undefined, true);
+  doc.elementFromPoint = x => x === 15 ? frame : button;
+  assert.match(plan({ kind: 'drag', start: { x: 10, y: 10 }, end: { x: 80, y: 80 } }).error, /framed/);
+  globalThis.innerWidth = 101;
+  doc.elementFromPoint = x => x === 50 ? frame : button;
+  assert.match(plan({ kind: 'wheel', start: null }).error, /framed/);
+});
+
 test('drag delivers held moves and releases only on the revalidated path', async (t) => {
   const { ctx, doc, button, element, log } = fixture(t);
   const end = element();

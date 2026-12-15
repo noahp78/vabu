@@ -20,14 +20,13 @@ While the bridge runs, requested browser data is shared with the local CLI. VABU
 
 | Permission | Reason |
 | --- | --- |
-| `nativeMessaging` | Connect the browser extension to the separately installed VABU native host on the same computer. The companion exposes a user-private Unix socket, not a network listener. |
+| `nativeMessaging` | Connect the browser extension to the separately installed VABU native host on the same computer. The companion exposes a user-private Unix socket, not a network listener. For Firefox input, viewport emulation and screenshots it connects to Firefox’s local WebDriver BiDi endpoint. |
 | `scripting` | Run bundled code to inspect selected documents and interact with their controls. |
-| `debugger` (Chrome) | Send tab-scoped input in Chrome, capture the viewport of an owned tab without switching tabs, and handle supported JavaScript dialogs there. The CLI does not expose arbitrary debugger commands. |
+| `debugger` (Chrome) | Set tab viewport dimensions, send tab-scoped input in Chrome, capture the viewport of an owned tab without switching tabs, and handle supported JavaScript dialogs there. The CLI does not expose arbitrary debugger commands. |
 | `tabGroups` | Name and color groups for tabs opened by VABU, including named sessions. |
 | `storage` | Store the socket override, JavaScript execution mode and automatic startup preference locally in the browser profile. On Chrome and Firefox, session storage records whether bridge startup was attempted or the bridge was stopped for the current browser session. |
 | `webNavigation` | Check document and frame identity and invalidate stale selections after navigation. |
 | HTTP(S) host access | Let the CLI open and inspect user-selected HTTP(S) sites, including background tabs, without requiring that a user first click each tab. Browser site-access settings still apply; Chrome requires separate approval for control of pre-existing tabs. |
-| Optional all-sites grant (Firefox) | Firefox’s tab-ID capture API requires this for viewport screenshots. It is not granted by the CLI and can be revoked in the popup. |
 
 The browser package contains its own implementation and does not fetch scripts from a server to execute them. Disclose `eval` separately: a local CLI caller can provide an expression for a selected, verified VABU-opened tab in its managed group, subject to the profile’s approval setting and the page’s policy. Store acceptance of this capability has not been verified; confirm it before distribution. Disclose that URLs, page content and website interactions may pass to the local CLI; do not describe it as processing only inside the browser. For AMO, the declared categories are browsing activity, website content, and website activity.
 
@@ -45,7 +44,7 @@ Upload the Chrome ZIP in the [Chrome Developer Dashboard](https://chrome.google.
 
 ## Reviewer test (macOS or Linux)
 
-No website account or credentials are needed. Use a disposable browser profile and a matching `install.sh` and `noahp78-vabu-<version>.tgz` from the release for the submitted revision.
+No website account or credentials are needed. For Firefox input, viewport emulation and screenshots, [start Firefox with remote debugging enabled](installation.md). Use a disposable browser profile and a matching `install.sh` and `noahp78-vabu-<version>.tgz` from the release for the submitted revision.
 
 1. Install the submitted extension. For Chrome, copy the ID of the installed version from `chrome://extensions`; do not use the ID of a developer’s unpacked build.
 2. In the folder with the installer and archive, run `sh install.sh CHROME_EXTENSION_ID` for Chrome or `sh install.sh --firefox` for Firefox. In either browser, the automatic startup attempt may already have run before the host was installed. If the bridge is not running, choose **Start local bridge** in the extension popup.

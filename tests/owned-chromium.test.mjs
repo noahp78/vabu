@@ -114,12 +114,16 @@ test('isolated Chromium: click parity, scroll, capture, dialogs, styles, eval un
     else {
       res.setHeader('Content-Type', 'text/html');
       res.end(`<!doctype html><title>Owned fixture</title><body>Fixture
+      <span id="viewport-size" style="position:fixed;bottom:0;right:0;pointer-events:none"></span>
       <p id="style-target" style="font-size: 20px !important; margin: 2px 3px 4px 5px">Original content</p>
       <input type="file" id="protected"><div style="height: 150px"></div>
       <div id="panel" style="width: 200px; height: 160px; overflow: auto">
         <div style="position: sticky; top: 0"><button>Panel target</button><button id="cancel">Cancel scroll</button></div>
         <div style="height: 600px"></div>
       </div><div style="height: 250vh"></div><script>
+        const reportSize = () => { document.querySelector('#viewport-size').textContent = innerWidth + 'x' + innerHeight; };
+        addEventListener('resize', reportSize);
+        reportSize();
         const target = document.querySelector('#style-target');
         const panel = document.querySelector('#panel');
         const wheels = [];
@@ -163,7 +167,7 @@ test('isolated Chromium: click parity, scroll, capture, dialogs, styles, eval un
       const traceScroll = name => fetch(${JSON.stringify(url + 'scroll-step/')} + name);
       const originalScript = chrome.scripting.executeScript.bind(chrome.scripting);
       chrome.scripting.executeScript = async options => {
-        if (options.args?.[3] !== 'scroll' && !options.args?.[4]?.deadline) return originalScript(options);
+        if (options.args?.[2] !== 'scroll' && !options.args?.[4]?.deadline) return originalScript(options);
         await traceScroll('page-start');
         const reply = await originalScript(options);
         await traceScroll('page-end');
@@ -269,12 +273,32 @@ test('isolated Chromium: click parity, scroll, capture, dialogs, styles, eval un
       assert.equal((await scoped('tabs')).find(item => item.tab === tab).active, false);
     } finally { t.diagnostic('scroll trace: ' + scrollSteps.join(', ')); }
     assert.ok(scrollSteps.every(step => step.startsWith('page-')), 'background scroll never sends CDP mouse input');
+    const viewportSize = async () => (await scoped('inspect-element', JSON.stringify({ css: '#viewport-size' }))).text;
+    const originalSize = await viewportSize();
+    const existing = join(dir, 'existing.jpg');
+    await writeFile(existing, 'original');
+    await assert.rejects(cli('--session', sessionId, 'screenshot', existing), /EEXIST/);
+    assert.equal(await readFile(existing, 'utf8'), 'original');
+    assert.deepEqual(await scoped('viewport', '390', '844'), { width: 390, height: 844 });
+    assert.equal(await viewportSize(), '390x844');
     const jpeg = join(dir, 'viewport.jpg');
     assert.deepEqual(await scoped('screenshot', jpeg), { path: jpeg, format: 'jpeg' });
-    assert.deepEqual((await readFile(jpeg)).subarray(0, 3), Buffer.from([255, 216, 255]));
+    const image = await readFile(jpeg);
+    assert.deepEqual(image.subarray(0, 3), Buffer.from([255, 216, 255]));
+    const frame = image.indexOf(Buffer.from([0xff, 0xc0])); // JPEG baseline frame header
+    assert.ok(frame > 0);
+    assert.deepEqual([image.readUInt16BE(frame + 7), image.readUInt16BE(frame + 5)], [390, 844]);
     assert.equal((await stat(jpeg)).mode & 0o777, 0o600);
     assert.equal((await scoped('tabs')).find(t => t.tab === tab).active, false);
-    await assert.rejects(cli('--session', sessionId, 'screenshot', jpeg), /EEXIST/);
+    assert.deepEqual(await scoped('viewport', 'reset'), { reset: true });
+    assert.equal(await viewportSize(), originalSize);
+    const png = join(dir, 'reset.png');
+    await scoped('screenshot', png, '--if-changed');
+    const resetImage = await readFile(png);
+    assert.equal(resetImage.readUInt32BE(16) + 'x' + resetImage.readUInt32BE(20), originalSize);
+    const repeated = await scoped('screenshot', join(dir, 'unchanged.png'), '--if-changed');
+    assert.equal(repeated.unchanged, true);
+    assert.equal((await scoped('tabs')).find(t => t.tab === tab).active, false);
     for (const [i, [type, action]] of [['alert', 'accept'], ['confirm', 'accept'], ['prompt', 'dismiss']].entries()) {
       next = type;
       const dialog = await until(() => scoped('inspect-dialog', 'show').catch(() => null));
@@ -404,6 +428,13 @@ test('isolated Chromium: click parity, scroll, capture, dialogs, styles, eval un
       assert.ok(await until(() => navigations.includes(`/nav-result/${destination}`)));
       assert.equal((await scoped('tabs')).find(t => t.tab === nav.tab).active, false);
     }
+    titles.length = 0;
+    const regular = await json('open', url);
+    await until(() => json('use', String(regular.tab)).catch(() => null));
+    await until(() => titles.includes('🟣 Owned fixture'));
+    assert.equal(await json('title'), 'Owned fixture');
+    await json('release');
+    await until(() => titles.includes('Owned fixture'));
     browser.kill();
     await browserEnded;
   } finally {

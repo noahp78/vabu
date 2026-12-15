@@ -1,10 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
+import { groupNewTab } from '../extension/shared/tab-lifecycle.mjs';
 
-const source = await readFile(new URL('../extension/firefox/background.mjs', import.meta.url), 'utf8');
-const body = source.slice(source.indexOf('async function groupNewTab('), source.indexOf('\nasync function command('));
-const make = (browser) => new Function('browser', `${body}; return groupNewTab;`)(browser);
+const make = browser => (connection, tab) => groupNewTab(browser, tab, undefined, connection);
 
 test('groups only owned tabs, per window, and rejects modified groups', async () => {
   const groups = new Map(), members = new Map();

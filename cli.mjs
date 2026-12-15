@@ -23,6 +23,9 @@ Keep tabs in the background for automation. Use tab-show only on request
 or for an agreed handoff to the user, never as an automation fallback.
 Use built-in form actions (fill, select-option, set-checked) without eval.
 
+Set the selected VABU tab's CSS viewport without resizing the window:
+    viewport WIDTH HEIGHT | viewport reset
+
 Client-side options for supported browser commands:
     snapshot --brief
     snapshot [--role ROLE] [--find TEXT | --regex PATTERN]

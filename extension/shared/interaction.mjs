@@ -75,8 +75,8 @@ export const commands = {
 
 // Self-contained for chrome.scripting.executeScript in the isolated top document.
 // Reuses the existing overlay, waitCursor, and snapshot refs; never calls native coordinate input.
-// shortcut: synthetic input only, upgrade if Chrome exposes trusted dispatch bound to a checked DOM target.
-export function interactionInPage(origin, overlayKey, phase, payload, backgroundScroll) {
+// Firefox can request a validated input plan instead of dispatching synthetic events.
+export function interactionInPage(origin, overlayKey, phase, payload, backgroundScroll, planInput = false) {
   const ok = (value) => ({ ok: true, value });
   const fail = (error) => ({ error });
   const state = globalThis.vabuCursorState;
@@ -101,12 +101,15 @@ export function interactionInPage(origin, overlayKey, phase, payload, background
     if (!element.checkVisibility({ visibilityProperty: true })) throw new Error('Snapshot control is not visible');
     return element;
   };
+  // WebDriver dispatches integer CSS coordinates. Validate the same pixel,
+  // including intermediate drag points and the default wheel position.
+  const pixel = ({ x, y }) => planInput ? { x: Math.floor(x), y: Math.floor(y) } : { x, y };
   const hit = ({ x, y }) => {
     if (!(x >= 0 && y >= 0 && x < innerWidth && y < innerHeight)) throw new Error('Coordinates outside the viewport');
     return safe(document.elementFromPoint(x, y));
   };
   const resolve = (point, selection) => {
-    if (!point) return state.point ?? { x: innerWidth / 2, y: innerHeight / 2 };
+    if (!point) return pixel(state.point ?? { x: innerWidth / 2, y: innerHeight / 2 });
     if (!point.ref) return point;
     let element = lookup(point.ref);
     const proxy = selection && state.radioProxies?.get(state.targets)?.get(element);
@@ -129,6 +132,7 @@ export function interactionInPage(origin, overlayKey, phase, payload, background
       element.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' });
       ({ x, y } = center());
     }
+    ({ x, y } = pixel({ x, y }));
     const target = hit({ x, y });
     if (!element.contains(target) || (selection?.proxy && !selection.proxy.valid(target))) {
       throw new Error('Snapshot control is covered or unavailable');
@@ -209,7 +213,7 @@ export function interactionInPage(origin, overlayKey, phase, payload, background
       const points = [start];
       if (payload.kind === 'drag') {
         const { x, y } = resolve(payload.end);
-        for (let i = 1; i <= 12; i++) points.push({ x: start.x + (x - start.x) * i / 12, y: start.y + (y - start.y) * i / 12 });
+        for (let i = 1; i <= 12; i++) points.push(pixel({ x: start.x + (x - start.x) * i / 12, y: start.y + (y - start.y) * i / 12 }));
       } else if (payload.kind !== 'click') throw new Error('Invalid interaction preview');
       const path = points.map((point) => {
         const element = hit(point);
@@ -232,6 +236,7 @@ export function interactionInPage(origin, overlayKey, phase, payload, background
         throw new Error('Snapshot changed during interaction');
       }
       for (const step of path) checkedHit(step);
+      if (planInput) return ok(path.map(step => step.point));
       const [button, buttons] = action.button ?? [0, 1];
       const emit = (step, type, held, detail) => send(checkedHit(step), type, step.point, { ...action.keys, button, buttons: held, detail });
       for (let detail = 1; detail <= (action.count ?? 1); detail++) {
@@ -263,6 +268,7 @@ export function interactionInPage(origin, overlayKey, phase, payload, background
       const point = resolve(payload.start);
       const element = hit(point);
       cursor(point, false);
+      if (planInput) return ok([point]);
       if (payload.kind === 'move') {
         send(element, 'pointermove', point);
         send(checkedHit({ point, element }), 'mousemove', point);
@@ -290,6 +296,7 @@ export function interactionInPage(origin, overlayKey, phase, payload, background
 
     const field = payload.ref ? lookup(payload.ref) : safe(document.activeElement);
     if (payload.kind === 'key') {
+      if (planInput) return ok([]);
       const keys = { Alt: 'altKey', Control: 'ctrlKey', Meta: 'metaKey', Shift: 'shiftKey' };
       const held = {};
       const keyEvent = (type, key) => fire(field, new KeyboardEvent(type, { ...event, ...held, key }));
@@ -323,6 +330,7 @@ export function interactionInPage(origin, overlayKey, phase, payload, background
     const textControl = field instanceof HTMLTextAreaElement || (field.localName === 'input' && ['text', 'search', 'url', 'tel', 'email', 'number', 'password'].includes(field.type));
     if (!(editable || textControl) || field.readOnly) throw new Error('Expected an editable non-protected text field');
     const inserting = payload.kind === 'insert';
+    if (inserting && planInput) return ok([]);
     const edit = { ...event, inputType: inserting ? 'insertText' : 'insertReplacementText', data: payload.text };
     const validate = () => {
       safe(field);

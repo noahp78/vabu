@@ -1,12 +1,13 @@
 {
   "name": "@noahp78/vabu",
-  "version": "0.5.2",
+  "version": "0.6.0",
   "description": "VABU local browser bridge and CLI for Chrome and Firefox",
   "license": "MIT",
   "type": "module",
   "bin": { "vabu": "cli.mjs" },
   "engines": { "node": ">=22" },
   "files": [
+    "bidi.mjs",
     "cli.mjs",
     "install.mjs",
     "native.mjs",

@@ -17,18 +17,37 @@ export async function captureOwnedViewport({ tabId, createGuard, sendCommand, fo
   if (!guard || typeof guard.assertValid !== 'function' || typeof guard.close !== 'function') {
     throw new Error('Invalid capture guard');
   }
-  let timer;
+  let timer, paintTimer, finished = false;
   try {
     await guard.assertValid();
+    // A throttled renderer sometimes stops submitting frames while CDP is
+    // waiting. Request a repaint, not a second capture or a tab activation.
+    const repaint = new Promise((_, reject) => {
+      if (!guard.requestPaint) return;
+      let attempts = 0;
+      const paint = async () => {
+        try {
+          await guard.assertValid();
+          if (finished) return;
+          await guard.requestPaint();
+          if (!finished && ++attempts < 3) paintTimer = setTimeout(paint, 500);
+        } catch (error) { reject(error); }
+      };
+      paintTimer = setTimeout(paint, 250);
+    });
     const result = await Promise.race([
+      repaint,
       sendCommand({ tabId }, 'Page.captureScreenshot', {
         format, ...(format === 'jpeg' ? { quality } : {}), captureBeyondViewport: false,
       }),
       new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('Chrome screenshot timed out')), 12_000); }),
     ]);
+    finished = true;
     await guard.assertValid();
     return validateCapture(result?.data, format);
   } finally {
+    finished = true;
+    clearTimeout(paintTimer);
     clearTimeout(timer);
     await guard.close();
   }

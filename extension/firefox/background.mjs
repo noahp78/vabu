@@ -9,11 +9,13 @@ import { commands as wait } from '../shared/wait.mjs';
 import { commands as get } from '../shared/get-element.mjs';
 import { captureOptions, captureResponse, validateCapture } from '../shared/capture-jpeg.mjs';
 import { feedbackCount, handleFeedback, invalidateFeedback, listFeedback, takeFeedback } from '../shared/feedback.mjs';
-import { forgetWorkspaceWindow, listWindowSessions, manageOwnedTab, openBackgroundTab, setPreferredWindow, watchManagedGroup, windowPreferenceStatus } from '../shared/tab-lifecycle.mjs';
+import { forgetWorkspaceWindow, groupNewTab, listWindowSessions, manageOwnedTab, openBackgroundTab, setPreferredWindow, watchManagedGroup, windowPreferenceStatus } from '../shared/tab-lifecycle.mjs';
 import { browserInstructions } from '../shared/browser-instructions.mjs';
 import { createEvalApproval } from '../shared/eval.mjs';
 import { navigationTiming } from '../shared/navigation-timing.mjs';
 import { createFirefoxFrameScope, hasDocumentId, hasFrameApis, injectDocument, navigationEvents, unavailable } from './frame-read.mjs';
+import { parseViewport } from '../shared/viewport.mjs';
+import { bidiClient, bindContext, inputSources } from './bidi.mjs';
 
 const browser = globalThis.browser;
 const channel = 'vabu-selected-document';
@@ -50,7 +52,8 @@ function start(socketOverride) {
   const port = browser.runtime.connectNative('local.vabu');
   const { promise: ready, resolve, reject } = Promise.withResolvers();
   const connection = bridge = { port, socketName, socketOverride, ready, reject, online: false, busy: false,
-    workspaces: new Map(), groups: new Map(), ownedTabs: new Set(), windowPreferenceBridgeId: crypto.randomUUID() };
+    viewports: new Map(), workspaces: new Map(), groups: new Map(), ownedTabs: new Set(), windowPreferenceBridgeId: crypto.randomUUID() };
+  connection.bidi = bidiClient(port, () => connection.commandId);
   port.onDisconnect.addListener(() => stop(connection, port.error?.message || 'Native host disconnected'));
   port.onMessage.addListener(async (msg) => {
     if (bridge !== connection) return;
@@ -66,6 +69,7 @@ function start(socketOverride) {
     if (!connection.online || typeof msg?.id !== 'string') return;
     if (connection.busy) return port.postMessage({ id: msg.id, error: 'Another command is running' });
     connection.busy = true;
+    connection.commandId = msg.id;
     try {
       let beforeReply, assertCurrent;
       const value = await command(connection, msg.args, (check, verify) => { beforeReply = check; assertCurrent = verify; });
@@ -75,6 +79,7 @@ function start(socketOverride) {
     } catch (error) {
       if (bridge === connection) port.postMessage({ id: msg.id, error: error.message });
     } finally {
+      connection.commandId = undefined;
       connection.busy = false;
     }
   });
@@ -197,6 +202,7 @@ browser.windows?.onRemoved?.addListener((id) => forgetWorkspaceWindow(bridge, id
 browser.tabs.onRemoved.addListener((id) => {
   invalidateFeedback(bridge, id);
   if (id === selected?.id) release();
+  bridge?.viewports.delete(id);
   bridge?.ownedTabs.delete(id);
   for (const workspace of bridge?.workspaces.values() ?? []) workspace.ownedTabs.delete(id);
 });
@@ -353,25 +359,6 @@ async function waitForUrl(connection, s, terms) {
   }
 }
 
-async function groupNewTab({ groups, ownedTabs, name: title = 'VABU' }, tab) {
-  if (!browser.tabs.group || !browser.tabGroups) return null;
-  const id = groups.get(tab.windowId);
-  if (id !== undefined) {
-    const group = await browser.tabGroups.get(id).catch(() => null);
-    if (group?.windowId === tab.windowId && group.title === title) {
-      const members = await browser.tabs.query({ groupId: id });
-      if (members.length && members.every((member) => ownedTabs.has(member.id))) {
-        return browser.tabs.group({ groupId: id, tabIds: [tab.id] });
-      }
-    }
-    groups.delete(tab.windowId);
-  }
-  const created = await browser.tabs.group({ createProperties: { windowId: tab.windowId }, tabIds: [tab.id] });
-  await browser.tabGroups.update(created, { title, color: 'purple' });
-  groups.set(tab.windowId, created);
-  return created;
-}
-
 async function runFrameCommand(connection, workspace, s, verb, terms, setBeforeReply) {
   const inspection = isFrameInspection(verb, terms);
   if (verb === 'frames' && terms.length) throw new Error('Usage: frames');
@@ -404,7 +391,6 @@ async function runFrameCommand(connection, workspace, s, verb, terms, setBeforeR
 }
 
 function ownedDocumentScope(connection, workspace, s, feature) {
-  const screenshot = feature === 'screenshots';
   const owner = workspace ?? connection;
   if (!s || !owner.ownedTabs.has(s.id)) throw new Error('Select a tab opened by VABU in this bridge and workspace first');
   if (!frameApis || !s.documentId) {
@@ -420,9 +406,6 @@ function ownedDocumentScope(connection, workspace, s, feature) {
   };
   const verify = async () => {
     assertCurrent();
-    if (screenshot && !await browser.permissions.contains({ origins: ['<all_urls>'] })) {
-      throw new Error('Enable Firefox screenshots in the VABU popup first');
-    }
     const tab = await browser.tabs.get(id);
     const frame = await browser.webNavigation.getFrame({ tabId: id, frameId: 0 });
     if (tab.id !== id || tab.incognito || tab.discarded || tab.pendingUrl || tab.status !== 'complete' || tab.url !== href
@@ -435,7 +418,7 @@ function ownedDocumentScope(connection, workspace, s, feature) {
         && location.origin === expectedOrigin && location.href === expectedHref,
       args: [origin, href],
     }).catch(() => false) !== true) throw changed();
-    if (!await browser.permissions.contains({ origins: [...(screenshot ? ['<all_urls>'] : []), domainPattern(webUrl(href))] })) throw changed();
+    if (!await browser.permissions.contains({ origins: [domainPattern(webUrl(href))] })) throw changed();
     assertCurrent();
     return info(tab, webUrl(href));
   };
@@ -469,16 +452,45 @@ function runStyles(connection, workspace, s, terms, setBeforeReply) {
   }, setBeforeReply);
 }
 
+async function bidiScope(connection, workspace, s, feature) {
+  const scope = ownedDocumentScope(connection, workspace, s, feature);
+  const context = await bindContext(connection.bidi, scope, (...params) => page(s, ...params));
+  scope.assertCurrent();
+  return { ...scope, context };
+}
+
+async function runViewport(connection, workspace, s, terms, setBeforeReply) {
+  const viewport = parseViewport(terms);
+  const { context, verify, assertCurrent } = await bidiScope(connection, workspace, s, 'viewport changes');
+  const before = await page(s, 'viewportSize', false);
+  const original = connection.viewports.get(s.id) ?? before;
+  assertCurrent();
+  const reply = await connection.bidi('browsingContext.setViewport', { context, viewport });
+  assertCurrent();
+  const measured = await page(s, 'viewportSize', true);
+  if (viewport || reply.unconfirmed) {
+    const expected = viewport ?? original;
+    if (expected.width !== measured.width || expected.height !== measured.height) {
+      throw new Error('Firefox did not confirm the requested viewport. Check the layout before retrying.');
+    }
+  }
+  setBeforeReply(verify, () => {
+    assertCurrent();
+    if (viewport) connection.viewports.set(s.id, original);
+    else connection.viewports.delete(s.id);
+  });
+  return viewport ?? { reset: true };
+}
+
 async function runCapture(connection, workspace, s, terms, setBeforeReply) {
   const options = captureOptions(terms);
-  const { id, documentId, verify, assertCurrent } = ownedDocumentScope(connection, workspace, s, 'screenshots');
-  await verify();
+  const { context, documentId, verify, assertCurrent } = await bidiScope(connection, workspace, s, 'screenshots');
   assertCurrent();
-  if (typeof browser.tabs.captureTab !== 'function') throw new Error('Firefox tab-ID capture is unavailable');
   const { format, quality } = options;
-  const image = await browser.tabs.captureTab(id, { format, ...(format === 'jpeg' ? { quality } : {}) });
-  const prefix = `data:image/${format};base64,`;
-  const data = validateCapture(typeof image === 'string' && image.startsWith(prefix) ? image.slice(prefix.length) : undefined, format);
+  const image = await connection.bidi('browsingContext.captureScreenshot', {
+    context, origin: 'viewport', format: { type: 'image/' + format, ...(format === 'jpeg' ? { quality: quality / 100 } : {}) },
+  });
+  const data = validateCapture(image.data, format);
   const { value, next } = await captureResponse(data, options, s.lastCapture, documentId);
   setBeforeReply(verify, () => {
     assertCurrent();
@@ -546,7 +558,7 @@ async function command(connection, args, setBeforeReply) {
     const tab = await openBackgroundTab(browser, connection, owner, url, assertBridge, 'Firefox');
     assertBridge();
     owner.ownedTabs.add(tab.id);
-    const group = await groupNewTab(owner, tab).catch((error) => {
+    const group = await groupNewTab(browser, tab, workspace, connection).catch((error) => {
       if (workspace) throw new Error(`Tab ${tab.id} opened, but grouping failed: ${error.message}`);
       return null;
     });
@@ -598,20 +610,45 @@ async function command(connection, args, setBeforeReply) {
   }
   if (verb === 'eval') return evalApproval.run(s, terms,
     () => groupedDocumentScope(connection, workspace, s, 'eval expressions'), setBeforeReply);
+  if (verb === 'viewport') return runViewport(connection, workspace, s, terms, setBeforeReply);
   if (verb === 'screenshot') return runCapture(connection, workspace, s, terms, setBeforeReply);
   if (verb === 'get' && terms[0] === 'styles') return runStyles(connection, workspace, s, terms.slice(1), setBeforeReply);
   const findTicket = verb === 'find' ? crypto.randomUUID() : undefined;
+  let preview;
+  async function dispatch(op, ...args) {
+    if (op !== 'interaction' && op !== 'findInteraction') return page(s, op, ...args);
+    const [phase, payload] = args.slice(-2);
+    if (phase === 'apply' && ['fill', 'checked', 'select'].includes(payload.kind)) return page(s, op, ...args);
+    const scope = phase === 'commit' ? preview.scope : await bidiScope(connection, workspace, s, 'input actions');
+    if (phase === 'commit') await scope.verify();
+    // Move during preview so hover effects have occurred before the isolated
+    // script rechecks the same hit target and activation details at commit.
+    const result = await page(s, op, ...args);
+    if (phase === 'preview') preview = { scope, action: payload };
+    const action = phase === 'commit' ? preview.action : payload;
+    const actions = phase === 'preview' ? inputSources({ kind: 'move' }, [result]) : inputSources(action, result);
+    scope.assertCurrent();
+    try {
+      await connection.bidi('input.performActions', { context: scope.context, actions });
+      await scope.verify();
+      scope.assertCurrent();
+    } catch (error) {
+      throw new Error(`Firefox input outcome indeterminate: ${error.message}. Inspect before retrying`);
+    }
+    if (phase === 'preview') return result;
+    return action.kind === 'move' ? result[0] : true;
+  }
   const ctx = {
     origin: s?.origin,
     assertCurrent: () => current(s),
-    page: (...params) => page(s, ...params),
+    page: dispatch,
     waitForCursor: () => page(s, 'waitCursor'),
     getElement: (...params) => page(s, 'getElement', ...params),
     observeWait: (_, text) => page(s, 'waitText', text),
     findControl: (criteria) => page(s, 'findControl', criteria, findTicket),
     clickRef: (ref) => interaction['mouse-click'](['left', '-', ref], {
       ...ctx,
-      page: (_, ...params) => page(s, 'findInteraction', findTicket, ...params),
+      page: (_, ...params) => dispatch('findInteraction', findTicket, ...params),
     }),
     inspectionScope: async () => ({
       assertCurrent: () => current(s),

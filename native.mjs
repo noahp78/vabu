@@ -1,10 +1,14 @@
 import { randomUUID } from 'node:crypto';
+import { BidiClient } from './bidi.mjs';
 import { createServer } from 'node:net';
 import { privateSocketDirectory, requestLimit, responseLimit, socketPath } from './socket.mjs';
 
 process.umask(0o077);
 const pending = new Map();
 const clients = new Set();
+let bidiBusy = false;
+let bidi;
+let stopped = false;
 let input = Buffer.alloc(0);
 let configured = false;
 const configTimeout = setTimeout(() => startupError('Timed out waiting for VABU native configuration'), 10_000).unref();
@@ -45,6 +49,8 @@ const server = createServer((client) => {
 });
 
 function shutdown() {
+  stopped = true;
+  bidi?.close();
   clearTimeout(configTimeout);
   for (const client of clients) client.destroy();
   server.close();
@@ -54,6 +60,32 @@ function startupError(error) {
   clearTimeout(configTimeout);
   process.stdin.destroy();
   send({ startupError: error });
+}
+
+async function handleBidi(message) {
+  const { commandId, requestId, method, params } = message;
+  if (typeof requestId !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(requestId)) return;
+  if (!pending.has(commandId)) return send({ type: 'bidi', requestId, error: 'BiDi requires a pending CLI command' });
+  if (bidiBusy) return send({ type: 'bidi', requestId, error: 'Another BiDi operation is running' });
+  bidiBusy = true;
+  try {
+    bidi ??= new BidiClient();
+    const result = await bidi.request(method, params);
+    if (stopped || !pending.has(commandId)) return;
+    const json = JSON.stringify(result);
+    if (typeof json !== 'string' || Buffer.byteLength(json) > responseLimit) throw new Error('BiDi response exceeds limit or is invalid');
+    if (Buffer.byteLength(json) <= 900 * 1024) send({ type: 'bidi', requestId, result });
+    else {
+      for (let offset = 0; offset < json.length; offset += 128 * 1024) {
+        send({ type: 'bidi', requestId, chunk: json.slice(offset, offset + 128 * 1024) });
+      }
+      send({ type: 'bidi', requestId, done: true });
+    }
+  } catch (error) {
+    if (!stopped) send({ type: 'bidi', requestId, error: String(error.message).slice(0, 4096) });
+  } finally {
+    bidiBusy = false;
+  }
 }
 
 function configure(message) {
@@ -86,6 +118,10 @@ process.stdin.on('data', (chunk) => {
     if (!configured) {
       try { configure(message); }
       catch (error) { return startupError(error.message); }
+      continue;
+    }
+    if (message?.type === 'bidi') {
+      void handleBidi(message);
       continue;
     }
     const client = pending.get(message?.id);

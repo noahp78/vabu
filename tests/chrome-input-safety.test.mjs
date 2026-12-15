@@ -16,7 +16,7 @@ function fixture(hit) {
   const context = vm.createContext({ window, document, location: { origin, href: origin + '/' }, origin, URL,
     innerWidth: 100, innerHeight: 100, AbortController, setTimeout: () => {}, Date, vabuCursorState: state });
   const inPage = vm.runInContext(`(${inPageSource})`, context);
-  return { state, document, call: (operation, ...args) => inPage(origin, 'key', false, operation, ...args),
+  return { state, document, call: (operation, ...args) => inPage(origin, 'key', operation, ...args),
     fire: event => listener(event) };
 }
 

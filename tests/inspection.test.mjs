@@ -213,6 +213,27 @@ test('08: frame scope pins the intended document and checks approval before and 
   await assert.rejects(call('query', args, { async assertCurrent() {}, page: assert.fail }), /Unsupported/);
 });
 
+test('frame inspection accepts safe Firefox IDs and rejects invalid or unsafe IDs', async () => {
+  const ref = '@i00000000-0000-4000-8000-000000000000:1';
+  for (const id of ['2147483647', '32212254721', String(Number.MAX_SAFE_INTEGER)]) {
+    const ctx = { async assertCurrent() {}, async inspectionScope(frameId, doc) {
+      assert.equal(frameId, Number(id));
+      assert.equal(doc, documentId);
+      return { documentId, async assertCurrent() {}, async run(op) { return op === 'condition' ? true : op; } };
+    } };
+    const frame = ['--frame', id, documentId];
+    assert.equal(await call('query', [...frame, button], ctx), 'query');
+    assert.equal(await call('element', [...frame, button], ctx), 'element');
+    assert.deepEqual(await call('wait', [...frame, 'load', '1000'], ctx), { event: 'load' });
+    assert.equal(await call('click', [...frame, ref], ctx), 'click');
+  }
+  for (const id of ['0', '-1', '1.0', '1e2', ' 1', '', '9007199254740992', '99999999999999999']) {
+    for (const [verb, terms] of [['query', [button]], ['element', [button]], ['wait', ['load', '1000']], ['click', [ref]]]) {
+      await assert.rejects(call(verb, ['--frame', id, documentId, ...terms], { assertCurrent: assert.fail }), /Invalid frame ID/);
+    }
+  }
+});
+
 test('08: the isolated operation refuses mismatched and opaque origins', async (t) => {
   const { ctx } = fixture(t);
   globalThis.origin = 'null';

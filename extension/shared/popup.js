@@ -154,7 +154,6 @@ async function update(message) {
     cliHint.hidden = false;
     socketInput.placeholder = defaultSocketNames[browser];
     if (browser === 'chrome') connectApproval();
-    if (browser === 'firefox') void refreshScreenshotPermission();
     if (saved || connected || starting || socketInput.value === savedSocket) socketInput.value = socketOverride ?? '';
     savedSocket = socketOverride ?? '';
     if (saved) socketStatus.textContent = 'Socket name saved. Start the local bridge to use it.';
@@ -420,49 +419,6 @@ for (const [decision, button] of decisions) {
     approvalPort.postMessage({ token, decision });
   });
 }
-
-const screenshotSection = document.querySelector('#screenshots');
-const screenshotButton = document.querySelector('#screenshot-permission');
-const screenshotStatus = document.querySelector('#screenshot-status');
-const screenshotGrant = { origins: ['<all_urls>'] };
-let screenshotGranted;
-let screenshotBusy = false;
-let screenshotRevision = 0;
-
-async function refreshScreenshotPermission() {
-  const permissions = globalThis.browser?.permissions;
-  if (!permissions || screenshotBusy) return;
-  const revision = ++screenshotRevision;
-  screenshotSection.hidden = false;
-  let granted;
-  try { granted = await permissions.contains(screenshotGrant); } catch {}
-  if (revision !== screenshotRevision) return;
-  screenshotGranted = granted;
-  screenshotButton.disabled = typeof granted !== 'boolean';
-  screenshotButton.textContent = granted ? 'Revoke screenshot access' : 'Enable screenshots';
-}
-
-screenshotButton.addEventListener('click', async (event) => {
-  if (!event.isTrusted || current?.browser !== 'firefox' || screenshotBusy || screenshotButton.disabled) return;
-  ++screenshotRevision;
-  screenshotBusy = screenshotButton.disabled = true;
-  screenshotStatus.textContent = '';
-  const permissions = globalThis.browser.permissions;
-  try {
-    if (screenshotGranted) await permissions.remove(screenshotGrant);
-    else {
-      // Keep the trusted click for Firefox, then get the toolbar popup out of the way.
-      const request = permissions.request(screenshotGrant);
-      window.close();
-      if (!await request) screenshotStatus.textContent = 'All-sites access was not granted.';
-    }
-  } catch (error) {
-    screenshotStatus.textContent = error.message;
-  } finally {
-    screenshotBusy = false;
-    await refreshScreenshotPermission();
-  }
-});
 
 for (const [button, action] of [[feedback, 'feedback-start'], [recall, 'feedback-recall']]) {
   button.addEventListener('click', async (event) => {
