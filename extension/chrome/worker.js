@@ -726,6 +726,14 @@ function inPage(origin, key, operation, arg, y, animate = true, findTicket) {
     }
     const rect = target.getBoundingClientRect();
     ({ x, y } = visibleCenter(rect));
+    const center = document.elementFromPoint(x, y);
+    if (operation === 'click' && animate === false && target.localName === 'button'
+      && center?.localName === 'span' && center.parentElement === target) {
+      // A span can hide a closed shadow root. Only move to a direct hit on the requested button.
+      const padding = [[rect.left + 4, y], [rect.right - 4, y], [x, rect.top + 4], [x, rect.bottom - 4]];
+      const point = padding.find(([px, py]) => document.elementFromPoint(px, py) === target);
+      if (point) [x, y] = point;
+    }
   }
   if (x < 0 || y < 0 || x >= innerWidth || y >= innerHeight) return fail('Coordinates outside the viewport');
   const hit = document.elementFromPoint(x, y);

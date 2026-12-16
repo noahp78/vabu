@@ -36,6 +36,29 @@ function element({ tag = 'a', attrs = {}, parent, type, form } = {}) {
 function preview(f) { return f.call('click', 10, 10, false); }
 function confirm(f) { return f.call('confirmClick', null, true, 'https://example.test/'); }
 
+test('inactive button refs can hit exposed padding but never authorize the span itself', () => {
+  const button = element({ tag: 'button', type: 'submit', form: { ...element({ tag: 'form' }), action: '/submit' } });
+  const span = { ...element({ tag: 'span', parent: button }), parentElement: button };
+  Object.assign(button, {
+    checkVisibility: () => true,
+    contains: node => node === button || node === span,
+    getBoundingClientRect: () => ({ left: 0, right: 100, top: 0, bottom: 40 }),
+  });
+  const f = fixture(span);
+  f.state.targets = [button];
+  f.document.elementFromPoint = x => x < 12 ? button : span;
+  const click = () => f.call('click', '@r1', null, false);
+  assert.equal(click().ok, true);
+  assert.equal(confirm(f).ok, true);
+  f.call('click', 50, 20, false);
+  assert.match(confirm(f).error, /unsupported or changed/);
+  click();
+  f.document.elementFromPoint = () => span;
+  assert.match(confirm(f).error, /target changed/);
+  click();
+  assert.match(confirm(f).error, /unsupported or changed/);
+});
+
 test('inactive native links reject unsafe schemes and named targets and recheck mutations', () => {
   for (const attrs of [{ href: 'mailto:hello@example.test' }, { href: '/ok', target: 'existing' }, { href: '/ok', ping: '/audit' }]) {
     const f = fixture(element({ attrs }));
