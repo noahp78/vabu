@@ -64,7 +64,7 @@ test('isolated Chromium: click parity, scroll, capture, dialogs, styles, eval un
     }
     else if (req.url === '/click') {
       res.setHeader('Content-Type', 'text/html');
-      res.end(`<!doctype html><title>Click fixture</title><form><button>Submit fixture</button></form>
+      res.end(`<!doctype html><title>Click fixture</title><form><button style="padding: 12px"><span>Submit fixture</span></button></form>
       <div role="button" aria-label="Closed shadow fixture"></div><script>
         const host = document.querySelector('[role=button]');
         const hiddenButton = document.createElement('button');
