@@ -41,11 +41,6 @@ test('named sessions group their own tabs and reject commands targeting another 
         return { id, type: 'normal', incognito: false, focused: id === normalWindow.id,
           ...(options?.populate ? { tabs: [...tabs.values()].filter(tab => tab.windowId === id).map(tab => ({ ...tab })) } : {}) };
       },
-      async update(id, options) {
-        assert.deepEqual(options, { focused: true });
-        normalWindow = await this.get(id);
-        return { ...normalWindow, focused: true };
-      },
     },
     runtime: { onMessage: event(), onConnect: event(), getURL: () => 'popup', getManifest: () => ({ version: '1.2.3' }), connectNative: () => port },
     storage: { local: { async get() { return {}; } }, session: { async set() {} } },
@@ -337,8 +332,9 @@ test('named sessions group their own tabs and reject commands targeting another 
     const extra = await run(...B, 'open', 'https://example.test/');
     normalWindow = savedWindow;
     assert.deepEqual(await run(...B, 'tab-show', String(extra.tab)),
-      { tab: extra.tab, window: 2, active: true, focused: true });
-    assert.equal(normalWindow.id, 2);
+      { tab: extra.tab, window: 2, active: true, focused: false });
+    assert.equal(normalWindow.id, 1);
+    normalWindow = { ...savedWindow, id: 2 };
     assert.equal((await run(...B, 'status')).tab, null);
     assert.match(await run('tab-navigate', String(extra.tab), 'https://example.test/next'), /not owned/);
     await run(...B, 'use', String(extra.tab));

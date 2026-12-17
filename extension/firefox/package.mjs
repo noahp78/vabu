@@ -6,7 +6,7 @@ import { inspectionPage } from '../shared/inspection.mjs';
 import { scopedSnapshotInPage } from '../shared/scoped-snapshot.mjs';
 import { waitTextInPage } from '../shared/wait.mjs';
 import { getElementInPage } from '../shared/get-element.mjs';
-import { viewportInPage } from '../shared/viewport.mjs';
+import { viewportInPage, deviceInPage } from '../shared/viewport.mjs';
 import { install } from './content.mjs';
 
 export async function stageFirefox(directory) {
@@ -22,7 +22,7 @@ export async function stageFirefox(directory) {
         const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
         return [hex.slice(0, 8), hex.slice(8, 12), hex.slice(12, 16), hex.slice(16, 20), hex.slice(20)].join('-');
       } };
-      (${install})(${interactionInPage}, ${inspectionPage}, ${scopedSnapshotInPage}, ${waitTextInPage}, ${getElementInPage}, ${viewportInPage});
+      (${install})(${interactionInPage}, ${inspectionPage}, ${scopedSnapshotInPage}, ${waitTextInPage}, ${getElementInPage}, ${viewportInPage}, ${deviceInPage});
     })();\n`);
 }
 

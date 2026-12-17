@@ -40,12 +40,7 @@ test('Firefox named sessions isolate selection, ownership and safe group reuse',
       },
       async get(id) {
         if (id === unavailableWindow) throw new Error('Window lookup failed');
-        return { id, type: 'normal', incognito: false };
-      },
-      async update(id, options) {
-        assert.deepEqual(options, { focused: true });
-        windowId = id;
-        return { ...await this.get(id), focused: true };
+        return { id, type: 'normal', incognito: false, focused: id === windowId };
       },
     },
     scripting: { async executeScript({ target, files }) {
@@ -218,8 +213,8 @@ test('Firefox named sessions isolate selection, ownership and safe group reuse',
     await fails(/not owned/, 'tab-show', String(tab.id));
     windowId = 2;
     assert.deepEqual(await run('tab-show', String(regular.tab)),
-      { tab: regular.tab, window: 1, active: true, focused: true });
-    assert.equal(windowId, 1);
+      { tab: regular.tab, window: 1, active: true, focused: false });
+    assert.equal(windowId, 2);
     assert.equal((await run('status')).tab, null);
     await fails(/active or pinned/, 'tab-close', String(regular.tab));
     const unused = await run('open', url);

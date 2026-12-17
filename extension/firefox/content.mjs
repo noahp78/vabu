@@ -1,5 +1,5 @@
 // Packaged as a classic isolated content script, with the shared page functions inlined.
-export function install(interactionInPage, inspectionPage, scopedSnapshotInPage, waitTextInPage, getElementInPage, viewportInPage) {
+export function install(interactionInPage, inspectionPage, scopedSnapshotInPage, waitTextInPage, getElementInPage, viewportInPage, deviceInPage) {
   if (window !== window.top || globalThis.vabuFirefoxInstalled) return;
   globalThis.vabuFirefoxInstalled = true;
   let active;
@@ -18,7 +18,7 @@ export function install(interactionInPage, inspectionPage, scopedSnapshotInPage,
     closeActive?.();
     active = port;
     let state;
-    let challenge;
+    let challenge, touchPreview;
     let originalTitle, markedTitle, observer;
     const title = () => document.title === markedTitle ? originalTitle : document.title;
     function markTab() {
@@ -91,6 +91,35 @@ export function install(interactionInPage, inspectionPage, scopedSnapshotInPage,
           return ok(seen);
         }
         case 'viewportSize': return ok(viewportInPage(state.href, args[0]));
+        case 'device': return ok(deviceInPage(state.href));
+        case 'touchPreview': {
+          const [ticket, points] = args;
+          touchPreview = undefined;
+          // Use the same protected-target, activation and snapshot checks as a
+          // click for every actual touch pixel. Preview the start point last.
+          const path = [];
+          for (const start of points.toReversed()) {
+            const result = interactionInPage(state.origin, state.key, 'preview', { kind: 'click', start, ticket }, undefined, true);
+            if (!result.ok) return result;
+            path.unshift(state.interactionPreview);
+            delete state.interactionPreview;
+          }
+          touchPreview = { ticket, path };
+          return ok(true);
+        }
+        case 'touchCommit': {
+          const preview = touchPreview;
+          touchPreview = undefined;
+          if (!preview || preview.ticket !== args[0]) throw new Error('Touch preview expired');
+          const points = [];
+          for (const step of preview.path) {
+            state.interactionPreview = step;
+            const result = interactionInPage(state.origin, state.key, 'commit', preview.ticket, undefined, true);
+            if (!result.ok) return result;
+            points.push(result.value[0]);
+          }
+          return ok(points);
+        }
         case 'title': return ok(title().slice(0, 200));
         case 'snapshot': {
           state.targets = Array.from(document.querySelectorAll(

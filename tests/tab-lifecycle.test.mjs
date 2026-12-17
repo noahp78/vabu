@@ -274,13 +274,7 @@ test('tab-show can activate a still-loading tab with an approved pending URL', a
   const api = {
     permissions: { async contains() { return true; } },
     windows: {
-      async get(id) { return normal(id); },
-      async update(id, options) {
-        assert.equal(tab.active, true);
-        assert.equal(id, 2);
-        assert.deepEqual(options, { focused: true });
-        return { ...normal(id), focused: false };
-      },
+      async get(id) { return { ...normal(id), focused: true }; },
     },
     tabs: {
       async get() { return { ...tab }; },
@@ -299,7 +293,7 @@ test('tab-show can activate a still-loading tab with an approved pending URL', a
   assert.equal(tab.active, false);
   api.permissions.contains = async () => true;
   assert.deepEqual(await manageOwnedTab(api, 'tab-show', ['10'], () => true, noop),
-    { tab: 10, window: 2, active: true, focused: false });
+    { tab: 10, window: 2, active: true, focused: true });
   assert.equal(tab.status, 'loading');
 });
 

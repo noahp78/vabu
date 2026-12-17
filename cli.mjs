@@ -26,6 +26,10 @@ Use built-in form actions (fill, select-option, set-checked) without eval.
 Set the selected VABU tab's CSS viewport without resizing the window:
     viewport WIDTH HEIGHT | viewport reset
 
+Test a mobile profile or send touch input on a VABU-opened tab:
+    device list | device NAME [--landscape] | device status | device reset
+    tap @rN | tap X Y | swipe up|down|left|right [X Y]
+
 Client-side options for supported browser commands:
     snapshot --brief
     snapshot [--role ROLE] [--find TEXT | --regex PATTERN]

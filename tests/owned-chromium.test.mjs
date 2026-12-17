@@ -3,6 +3,7 @@ import { execFile, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { mkdtemp, mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
+import { mobileFixture } from './mobile-fixture.mjs';
 import { once } from 'node:events';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -45,7 +46,9 @@ test('isolated Chromium: click parity, scroll, capture, dialogs, styles, eval un
   const submissions = [];
   const navigations = [];
   const titles = [];
+  const mobile = mobileFixture();
   const server = createServer((req, res) => {
+    if (mobile.serve(req, res)) return;
     if (req.url === '/next') { polling = true; res.end(next); next = ''; }
     else if (req.url.startsWith('/result/')) { result = req.url; res.end(); }
     else if (req.url.startsWith('/scroll-step/')) { scrollSteps.push(req.url.slice('/scroll-step/'.length)); res.end(); }
@@ -435,6 +438,7 @@ test('isolated Chromium: click parity, scroll, capture, dialogs, styles, eval un
     assert.equal(await json('title'), 'Owned fixture');
     await json('release');
     await until(() => titles.includes('Owned fixture'));
+    await mobile.check(scoped, url, until, true, dir);
     browser.kill();
     await browserEnded;
   } finally {

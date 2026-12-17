@@ -14,7 +14,7 @@ import { browserInstructions } from '../shared/browser-instructions.mjs';
 import { createEvalApproval } from '../shared/eval.mjs';
 import { navigationTiming } from '../shared/navigation-timing.mjs';
 import { createFirefoxFrameScope, hasDocumentId, hasFrameApis, injectDocument, navigationEvents, unavailable } from './frame-read.mjs';
-import { parseViewport } from '../shared/viewport.mjs';
+import { deviceProfiles, gesturePoints, parseDevice, parseGesture, parseViewport } from '../shared/viewport.mjs';
 import { bidiClient, bindContext, inputSources } from './bidi.mjs';
 
 const browser = globalThis.browser;
@@ -459,27 +459,105 @@ async function bidiScope(connection, workspace, s, feature) {
   return { ...scope, context };
 }
 
-async function runViewport(connection, workspace, s, terms, setBeforeReply) {
-  const viewport = parseViewport(terms);
+async function measureDevice(s) {
+  const measured = await page(s, 'device');
+  if (!measured) throw new Error('Cannot measure the selected Firefox document');
+  return measured;
+}
+
+function matchesOverrides(expected, measured) {
+  // Gecko rounds fractional scale factors to integral app units per device pixel.
+  return Math.abs(expected.devicePixelRatio - measured.devicePixelRatio) < 0.02 && expected.userAgent === measured.userAgent
+    && expected.screenWidth === measured.screenWidth && expected.screenHeight === measured.screenHeight
+    && expected.orientation === measured.orientation;
+}
+
+async function runViewport(connection, workspace, s, viewport, setBeforeReply, device) {
   const { context, verify, assertCurrent } = await bidiScope(connection, workspace, s, 'viewport changes');
+  const previous = connection.viewports.get(s.id);
+  const changeDevice = device !== undefined || !!previous?.baseline;
+  const baseline = changeDevice && (previous?.baseline ?? await measureDevice(s));
+  const overrides = device ? { userAgent: device.userAgent, devicePixelRatio: device.devicePixelRatio,
+    screenWidth: device.width, screenHeight: device.height, orientation: device.landscape ? 'landscape-primary' : 'portrait-primary' } : baseline;
   const before = await page(s, 'viewportSize', false);
-  const original = connection.viewports.get(s.id) ?? before;
+  const original = previous?.original ?? before;
   assertCurrent();
-  const reply = await connection.bidi('browsingContext.setViewport', { context, viewport });
+  if (changeDevice) {
+    // Navigation can interrupt this sequence. Keep the baseline for an
+    // explicit reset after reselection, never mutate an unverified context.
+    connection.viewports.set(s.id, { original, baseline });
+    const apply = async (method, params) => {
+      assertCurrent();
+      await connection.bidi(method, { contexts: [context], ...params });
+      await verify();
+    };
+    await apply('emulation.setUserAgentOverride', { userAgent: device?.userAgent ?? null });
+    await apply('emulation.setScreenSettingsOverride', { screenArea: device ? viewport : null });
+    await apply('emulation.setScreenOrientationOverride', {
+      screenOrientation: device ? { natural: 'portrait', type: overrides.orientation } : null,
+    });
+    assertCurrent();
+  }
+  const reply = await connection.bidi('browsingContext.setViewport', {
+    context, viewport, ...(changeDevice ? { devicePixelRatio: device?.devicePixelRatio ?? null } : {}),
+  });
   assertCurrent();
-  const measured = await page(s, 'viewportSize', true);
-  if (viewport || reply.unconfirmed) {
-    const expected = viewport ?? original;
-    if (expected.width !== measured.width || expected.height !== measured.height) {
-      throw new Error('Firefox did not confirm the requested viewport. Check the layout before retrying.');
-    }
+  const size = await page(s, 'viewportSize', true);
+  const measured = changeDevice ? await measureDevice(s) : size;
+  const expected = viewport ?? original;
+  if (!measured || ((viewport || reply.unconfirmed) && (expected.width !== measured.width || expected.height !== measured.height))
+    || (changeDevice && !matchesOverrides(overrides, measured))) {
+    throw new Error('Firefox did not confirm the requested viewport or device. Check the layout and reset before retrying.');
   }
   setBeforeReply(verify, () => {
     assertCurrent();
-    if (viewport) connection.viewports.set(s.id, original);
+    if (viewport) connection.viewports.set(s.id, device ? { original, baseline, device, overrides } : { original });
     else connection.viewports.delete(s.id);
   });
-  return viewport ?? { reset: true };
+  return device ? { device, measured, mobileLayout: false } : viewport ?? { reset: true };
+}
+
+async function runDevice(connection, workspace, s, terms, setBeforeReply) {
+  const device = parseDevice(terms);
+  if (device.list) return { devices: deviceProfiles };
+  if (device.status) {
+    const scope = await bidiScope(connection, workspace, s, 'device measurements');
+    const measured = await measureDevice(s);
+    const { device: profile, overrides } = connection.viewports.get(s.id) ?? {};
+    setBeforeReply(scope.verify, scope.assertCurrent);
+    const matches = profile && profile.width === measured.width && profile.height === measured.height && matchesOverrides(overrides, measured);
+    return { device: matches ? profile : null, measured, mobileLayout: false };
+  }
+  if (device.reset) return runViewport(connection, workspace, s, null, setBeforeReply, null);
+  return runViewport(connection, workspace, s, { width: device.width, height: device.height }, setBeforeReply, device);
+}
+
+async function runGesture(connection, workspace, s, verb, terms, setBeforeReply) {
+  const gesture = parseGesture(verb, terms);
+  const scope = await bidiScope(connection, workspace, s, 'touch gestures');
+  const { width, height } = await measureDevice(s);
+  const points = gesture.ref ? [gesture] : gesturePoints(gesture, width, height);
+  const ticket = crypto.randomUUID();
+  await page(s, 'touchPreview', ticket, points);
+  await page(s, 'waitCursor');
+  await scope.verify();
+  const [start, ...path] = await page(s, 'touchCommit', ticket);
+  // Zero-duration moves avoid interpolating through unchecked pixels.
+  const move = ({ x, y }) => ({ type: 'pointerMove', x, y, duration: 0 });
+  const actions = [move(start), { type: 'pointerDown', button: 0 }];
+  for (const point of path) actions.push({ type: 'pause', duration: 32 }, move(point));
+  actions.push({ type: 'pointerUp', button: 0 });
+  scope.assertCurrent();
+  try {
+    await connection.bidi('input.performActions', { context: scope.context,
+      actions: [{ type: 'pointer', id: 'touch', parameters: { pointerType: 'touch' }, actions }] });
+    await scope.verify();
+    scope.assertCurrent();
+  } catch (error) {
+    throw new Error(`Firefox touch outcome indeterminate: ${error.message}. Inspect before retrying`);
+  }
+  setBeforeReply(undefined, scope.assertCurrent);
+  return { dispatched: true, trusted: true, ...(verb === 'tap' ? start : { start, end: path.at(-1) }) };
 }
 
 async function runCapture(connection, workspace, s, terms, setBeforeReply) {
@@ -526,6 +604,9 @@ async function command(connection, args, setBeforeReply) {
     return Array.from(workspaces, ([sessionId, { name }]) => ({ sessionId, name }));
   }
   if (named && verb === 'session-end' && !terms.length) {
+    for (const tab of workspace.ownedTabs) {
+      if (connection.viewports.get(tab)?.baseline) throw new Error(`Run device reset on tab ${tab} or close it before ending the session`);
+    }
     if (selected?.workspace === workspace) release();
     workspaces.delete(id);
     return { ended: true };
@@ -577,6 +658,7 @@ async function command(connection, args, setBeforeReply) {
   }
 
   const s = selected;
+  if (verb === 'device') return runDevice(connection, workspace, s, terms, setBeforeReply);
   if (s && s.workspace !== workspace) throw new Error('Select a tab for this VABU session with use TAB_ID');
   if (verb === 'frame-list' || verb === 'frame-read' || isFrameInspection(verb, terms)) {
     return runFrameCommand(connection, workspace, s, verb, terms, setBeforeReply);
@@ -610,7 +692,8 @@ async function command(connection, args, setBeforeReply) {
   }
   if (verb === 'eval') return evalApproval.run(s, terms,
     () => groupedDocumentScope(connection, workspace, s, 'eval expressions'), setBeforeReply);
-  if (verb === 'viewport') return runViewport(connection, workspace, s, terms, setBeforeReply);
+  if (verb === 'viewport') return runViewport(connection, workspace, s, parseViewport(terms), setBeforeReply);
+  if (verb === 'tap' || verb === 'swipe') return runGesture(connection, workspace, s, verb, terms, setBeforeReply);
   if (verb === 'screenshot') return runCapture(connection, workspace, s, terms, setBeforeReply);
   if (verb === 'get' && terms[0] === 'styles') return runStyles(connection, workspace, s, terms.slice(1), setBeforeReply);
   const findTicket = verb === 'find' ? crypto.randomUUID() : undefined;
