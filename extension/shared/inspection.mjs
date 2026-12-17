@@ -1,14 +1,19 @@
 const locatorKinds = ['css', 'role', 'text', 'name', 'label', 'testid', 'ref'];
 const refPattern = /^@i[\da-f-]{36}:[1-9]\d?$/;
 
-export async function getStyles(terms, { verify, assertCurrent, run }, setBeforeReply) {
-  if (terms.length !== 1 || !refPattern.test(terms[0])) throw new Error('Usage: get styles @iREF');
+export function getStyles(terms, scope, setBeforeReply) {
+  return inspectReference('styles', terms, scope, setBeforeReply);
+}
+
+export async function inspectReference(operation, terms, { verify, assertCurrent, run }, setBeforeReply) {
+  const command = operation === 'styles' ? 'get styles' : 'inspect-click';
+  if (terms.length !== 1 || !refPattern.test(terms[0])) throw new Error(`Usage: ${command} @iREF`);
   await verify();
   assertCurrent();
-  const result = await run('styles', terms[0]);
+  const result = await run(operation, terms[0]);
   await verify();
   assertCurrent();
-  if (result?.ok !== true) throw new Error(result?.error || 'Computed style read failed');
+  if (result?.ok !== true) throw new Error(result?.error || `${command} failed`);
   setBeforeReply(verify, assertCurrent);
   return result.value;
 }
@@ -371,17 +376,27 @@ export function inspectionPage(origin, key, operation, spec, frameScope, expecte
       return ok({ styles: Object.fromEntries(properties.map(property => [property, computed.getPropertyValue(property).slice(0, 1024)])) });
     }
     if (operation === 'scope' && owner) return ok(true);
-    if (operation === 'click') {
-      if (!owner) throw new Error('Frame required');
+    if (operation === 'button-click' || operation === 'click') {
+      if (operation === 'click' && !owner) throw new Error('Frame required');
       const el = resolveRef(spec);
-      if (!visible(el) || !enabled(el)) throw new Error('Frame control is hidden or disabled');
+      if (!visible(el) || !enabled(el)) throw new Error('Control is hidden or disabled');
       const rect = el.getBoundingClientRect();
       const left = Math.max(0, rect.left), right = Math.min(innerWidth, rect.right);
       const top = Math.max(0, rect.top), bottom = Math.min(innerHeight, rect.bottom);
-      if (left >= right || top >= bottom) throw new Error('Frame control is outside the viewport');
+      if (left >= right || top >= bottom) throw new Error('Control is outside the viewport');
       const x = (left + right) / 2, y = (top + bottom) / 2;
       const hit = document.elementFromPoint(x, y);
       if (!hit || !el.contains(hit) || !safe(hit) || !enabled(hit)) throw new Error('Frame control is covered or unavailable');
+      if (operation === 'button-click') {
+        if (frameScope || window !== window.top || location.href !== expectedHref
+          || el.getRootNode() !== document || !(el instanceof HTMLButtonElement) || el.type !== 'button' || el.closest('a,label')
+          || el.hasAttribute('commandfor') || el.hasAttribute('popovertarget')) {
+          throw new Error('Expected a plain button[type=button] in the selected document');
+        }
+        // Target the verified button itself, never a nested control or shadow host.
+        el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, composed: true, clientX: x, clientY: y, detail: 1 }));
+        return ok({ dispatched: true, trusted: false });
+      }
       const parent = window.parent;
       for (let node = owner; node; node = node.parentElement) {
         const style = parent.getComputedStyle(node);

@@ -68,6 +68,7 @@ test('isolated Chromium: click parity, scroll, capture, dialogs, styles, eval un
     else if (req.url === '/click') {
       res.setHeader('Content-Type', 'text/html');
       res.end(`<!doctype html><title>Click fixture</title><form><button style="padding: 12px"><span>Submit fixture</span></button></form>
+      <button id="step" type="button" onclick="this.textContent = 'added:' + event.isTrusted + ':' + document.hidden"><span>Stap toevoegen</span></button>
       <div role="button" aria-label="Closed shadow fixture"></div><script>
         const host = document.querySelector('[role=button]');
         const hiddenButton = document.createElement('button');
@@ -405,6 +406,11 @@ test('isolated Chromium: click parity, scroll, capture, dialogs, styles, eval un
     await until(() => scoped('use', String(clickTab.tab)).catch(() => null));
     const { controls: clickControls } = await until(() => scoped('snapshot').then(value =>
       value.title === 'Click fixture' ? value : null).catch(() => null));
+    const step = await ref('#step');
+    await assert.rejects(scoped('inspect-click', await ref('form button')), /plain button/);
+    await assert.rejects(scoped('inspect-click', step), /Stale inspection reference/);
+    assert.deepEqual(await scoped('inspect-click', await ref('#step')), { dispatched: true, trusted: false });
+    assert.equal((await query('#step')).items[0].text, 'added:false:true');
     const shadowRef = clickControls.find(({ name }) => name === 'Closed shadow fixture').ref;
     await assert.rejects(scoped('click', shadowRef), /Background click destination unsupported or changed/);
     assert.ok(!orders.includes('closed-shadow-click'));
