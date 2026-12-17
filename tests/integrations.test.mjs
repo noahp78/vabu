@@ -121,18 +121,6 @@ test('diagnostics are fixed, filtered and discarded if scope changes during capt
   await assert.rejects(commands.assets([], ctx), /scope changed/);
 });
 
-test('temporary viewport sends bounded dimensions or reset only', async () => {
-  const changes = [];
-  const ctx = { assertCurrent: current, integrationViewport: async (size) => changes.push(size) };
-  await assert.rejects(commands.viewport(['640', '480'], { assertCurrent: current }), /unavailable/);
-  await assert.rejects(commands.viewport(['640', '8192'], ctx), /200 to 4096/);
-  await assert.rejects(commands.viewport(['0400', '1e3'], ctx), /200 to 4096/);
-  await assert.rejects(commands.viewport(['640', '480', '99999'], ctx), /Invalid/);
-  assert.deepEqual(await commands.viewport(['640', '480'], ctx), { width: 640, height: 480, expiresWithinMs: 30000 });
-  assert.deepEqual(await commands.viewport(['reset'], ctx), { reset: true });
-  assert.deepEqual(changes, [{ width: 640, height: 480 }, null]);
-});
-
 test('unsupported features never consult a transport, permission or testing API', async () => {
   assert.equal(commands.constructor, undefined);
   const untouched = new Proxy({}, { get: () => assert.fail('unsupported operation must not access context') });

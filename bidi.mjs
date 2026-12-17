@@ -2,8 +2,27 @@ import { responseLimit } from './socket.mjs';
 
 const methods = new Set([
   'contextsForUrl', 'probeContext', 'browsingContext.setViewport', 'browsingContext.captureScreenshot',
-  'input.performActions',
+  'input.performActions', 'emulation.setUserAgentOverride',
+  'emulation.setScreenSettingsOverride', 'emulation.setScreenOrientationOverride',
 ]);
+
+// Missing contexts would change the entire Firefox profile. Only allow one
+// context and the method-specific value (null clears that override).
+function validOverride(method, params) {
+  const { contexts, userAgent, screenArea, screenOrientation } = params;
+  if (!Array.isArray(contexts) || contexts.length !== 1 || typeof contexts[0] !== 'string' || !contexts[0]
+    || Object.keys(params).length !== 2) return false;
+  switch (method) {
+    case 'emulation.setUserAgentOverride':
+      return userAgent === null || (typeof userAgent === 'string' && /^[ -~]{1,512}$/.test(userAgent));
+    case 'emulation.setScreenSettingsOverride':
+      return screenArea === null || [screenArea?.width, screenArea?.height].every(n => Number.isInteger(n) && n > 0 && n <= 4096);
+    case 'emulation.setScreenOrientationOverride':
+      return screenOrientation === null || (screenOrientation?.natural === 'portrait'
+        && ['portrait-primary', 'landscape-primary'].includes(screenOrientation.type));
+    default: return false;
+  }
+}
 
 export class BidiClient {
   constructor({ port = process.env.VABU_BIDI_PORT ?? '9222', timeout = 6000 } = {}) {
@@ -88,6 +107,9 @@ export class BidiClient {
   async request(method, params) {
     if (!methods.has(method)) throw new Error('BiDi method not allowed');
     if (!params || typeof params !== 'object' || Array.isArray(params)) throw new Error('Invalid BiDi params');
+    if (method.startsWith('emulation.') && !validOverride(method, params)) {
+      throw new Error('Expected a single-context BiDi emulation override');
+    }
     // Each character of a 4000-character insertion expands into two key actions.
     const limit = method === 'input.performActions' ? 512 * 1024 : 32 * 1024;
     if (Buffer.byteLength(JSON.stringify(params)) > limit) throw new Error('BiDi params exceed limit');

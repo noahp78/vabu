@@ -308,7 +308,7 @@ export async function manageOwnedTab(api, verb, args, owns, assertBridge, releas
   const activated = await approved(original);
   assertOwned();
   if (!activated.active) throw new Error('VABU tab did not become active');
-  const focused = await api.windows.update(window.id, { focused: true });
+  const currentWindow = await api.windows.get(window.id);
   const current = await approved(original);
-  return { tab: id, window: window.id, active: current.active, focused: focused?.focused === true };
+  return { tab: id, window: window.id, active: current.active, focused: currentWindow.focused === true };
 }

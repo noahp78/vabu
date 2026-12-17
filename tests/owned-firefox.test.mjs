@@ -3,6 +3,7 @@ import { execFile, spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { mkdtemp, mkdir, readFile, rm } from 'node:fs/promises';
 import { createServer } from 'node:http';
+import { mobileFixture } from './mobile-fixture.mjs';
 import { createServer as createTcpServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
@@ -76,7 +77,9 @@ test('isolated Firefox: owned viewport, PNG capture, reset and click', {
     MOZ_HEADLESS: '1', MOZ_NO_REMOTE: '1' };
   let browser, browserEnded, browserLog = '', clicked, frameClicked;
   const titles = [];
+  const mobile = mobileFixture();
   const server = createServer((req, res) => {
+    if (mobile.serve(req, res)) return;
     if (req.url.startsWith('/title?')) {
       titles.push(new URL(req.url, 'http://127.0.0.1').searchParams.get('value'));
       res.end('ok');
@@ -193,6 +196,7 @@ test('isolated Firefox: owned viewport, PNG capture, reset and click', {
     assert.equal(await cli('title'), original);
     await cli('release');
     await until(() => titles.includes(original), 'restore regular tab title');
+    await mobile.check(scoped, url, until, false, dir);
   } finally {
     if (browser?.pid && browser.exitCode === null && browser.signalCode === null) {
       browser.kill('SIGKILL');

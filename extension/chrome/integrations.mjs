@@ -39,13 +39,6 @@ function manual(action) {
 
 const unavailable = (reason) => async () => { throw new Error(reason); };
 
-function dimension(value) {
-  if (!/^[1-9][0-9]{0,3}$/.test(value) || Number(value) < 200 || Number(value) > 4096) {
-    throw new Error('Viewport dimensions must be integers from 200 to 4096 CSS pixels');
-  }
-  return Number(value);
-}
-
 export const commands = Object.freeze({
   __proto__: null,
   'download': manual('download'),
@@ -82,15 +75,6 @@ export const commands = Object.freeze({
     });
   },
   'console-logs': unavailable('Safe console capture is unavailable; raw log payloads may contain credentials'),
-  'viewport': async (args, ctx) => {
-    const reset = args.length === 1 && args[0] === 'reset';
-    if (!reset) argsCount(args, 2);
-    if (typeof ctx.integrationViewport !== 'function') throw new Error('Temporary scoped viewport is unavailable');
-    const dimensions = reset ? null : { width: dimension(args[0]), height: dimension(args[1]) };
-    // Adapter uses a fixed lease of at most 30s and clears emulation on navigation and session teardown.
-    await checked(ctx, () => ctx.integrationViewport(dimensions));
-    return reset ? { reset: true } : { ...dimensions, expiresWithinMs: 30000 };
-  },
   'webmcp-list': unavailable('No supported public WebMCP consumer API is wired'),
   'webmcp-call': unavailable('No supported public WebMCP consumer API or scoped invocation approval is wired'),
 });

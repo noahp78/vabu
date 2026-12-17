@@ -96,6 +96,23 @@ test('native gates and chunks BiDi requests, and does not forward arbitrary meth
   send(child.stdin, { id: command.id, value: true }); await once(cli, 'data'); cli.destroy();
 });
 
+test('BiDi user agent overrides cannot leak to unrelated contexts', async (t) => {
+  const method = 'emulation.setUserAgentOverride';
+  const seen = [];
+  const port = await mock(t, (message, reply) => {
+    if (message.method === method) seen.push(message.params);
+    reply({ type: 'success', id: message.id, result: { contexts: [] } });
+  });
+  const client = new BidiClient({ port });
+  t.after(() => client.close());
+  await client.request('contextsForUrl', { href: 'https://fixture.test/' });
+  for (const scope of [{}, { contexts: [] }, { contexts: ['a', 'b'] }, { contexts: ['a'], userContexts: ['default'] }]) {
+    await assert.rejects(client.request(method, { ...scope, userAgent: 'Mobile' }), /single-context/);
+  }
+  for (const userAgent of ['Mobile', null]) await client.request(method, { contexts: ['a'], userAgent });
+  assert.deepEqual(seen, [{ contexts: ['a'], userAgent: 'Mobile' }, { contexts: ['a'], userAgent: null }]);
+});
+
 test('BiDi timeout preserves the session and ignores late replies', async (t) => {
   let late, sessions = 0;
   const port = await mock(t, (message, reply) => {

@@ -19,7 +19,7 @@ import { forgetWorkspaceWindow, groupNewTab, listWindowSessions, manageOwnedTab,
 import { browserInstructions } from '../shared/browser-instructions.mjs';
 import { createEvalApproval } from '../shared/eval.mjs';
 import { navigationTiming } from '../shared/navigation-timing.mjs';
-import { parseViewport, viewportInPage } from '../shared/viewport.mjs';
+import { deviceInPage, deviceProfiles, gesturePoints, parseDevice, parseGesture, parseViewport, viewportInPage } from '../shared/viewport.mjs';
 
 const adapterCommands = { __proto__: null, ...interaction, ...inspection, ...integrations, ...elementCommands, ...waitCommands, ...scopedCommands, ...findCommands };
 for (const verb of ['url', 'tab-info', 'session-start', 'session-handoff', 'session-restore', ...browserWideCommands]) {
@@ -597,6 +597,13 @@ function inPage(origin, key, operation, arg, y, animate = true, findTicket) {
   };
   const sameDestination = (before, after) => before && after && before.anchor === after.anchor
     && before.control === after.control && before.form === after.form && before.signature === after.signature;
+  if (operation === 'gestureSize') return ok({ width: innerWidth, height: innerHeight });
+  const unsafeTarget = hit => !hit || hit.closest('iframe,frame,embed,object,fencedframe,portal,input[type=file]')
+    || hit.closest('label')?.control?.matches('input[type=file]');
+  if (operation === 'touchPath') {
+    if (document.hidden || arg.some(({ x, y }) => unsafeTarget(document.elementFromPoint(x, y)))) return fail('Unsafe swipe path');
+    return ok(true);
+  }
   if (operation === 'clickReceipt') {
     const received = state.clickReceived;
     state.clickAbort?.abort();
@@ -621,8 +628,7 @@ function inPage(origin, key, operation, arg, y, animate = true, findTicket) {
     const verified = find?.verify();
     if (verified && !verified.ok) return verified;
     const { hit, x, y: clientY } = preview;
-    if (hit.closest('iframe,frame,embed,object,fencedframe,portal,input[type=file]')
-      || hit.closest('label')?.control?.matches('input[type=file]')) {
+    if (unsafeTarget(hit)) {
       return fail('Frame input and file pickers are not supported');
     }
     if (background) {
@@ -1005,6 +1011,7 @@ async function inputScope(connection, s, action, assertBefore = () => {}) {
   return { mode, url, inject, verifyDocument, assertCurrent,
     page: (...args) => inject(inPage, s.overlayKey, ...args),
     mouse: params => send('Input.dispatchMouseEvent', params),
+    touch: (type, point, check) => send('Input.dispatchTouchEvent', { type, touchPoints: point ? [point] : [] }, check),
     type: (text, token) => send('Input.insertText', { text }, () => inject(inPage, s.overlayKey, 'confirmType', token)),
   };
 }
@@ -1160,18 +1167,47 @@ async function runDebug(connection, verb, args, setBeforeReply) {
   return { recording: true };
 }
 
-async function runViewport(connection, args, setBeforeReply) {
-  const size = parseViewport(args);
+async function runGesture(connection, verb, args) {
+  const gesture = parseGesture(verb, args);
+  const s = requireOwnedSelection(connection);
+  const input = await inputScope(connection, s, verb, () => requireOwnedSelection(connection, s));
+  if (input.mode !== 'focused') throw new Error(`Chromium ${verb} requires the active tab in a focused window`);
+  // Reuse click's snapshot binding, hit test and final frame/file-picker guard.
+  const target = gesture.ref ? await input.page('click', gesture.ref, null) : gesture;
+  const { width, height } = await input.page('gestureSize');
+  const points = gesturePoints(target, width, height);
+  const start = points[0];
+  if (!gesture.ref) await input.page('click', start.x, start.y);
+  const path = points.slice(1);
+  if (path.length) await input.page('touchPath', path);
+  await input.touch('touchStart', start, () => input.page('confirmClick', null, false, input.url));
+  try {
+    for (const point of path) {
+      await new Promise(resolve => setTimeout(resolve, 16));
+      await input.touch('touchMove', point, () => input.page('touchPath', [point]));
+    }
+    await input.touch('touchEnd');
+  } catch (error) {
+    // Never release a contact into an unverified document or window.
+    throw new Error(`${verb} interrupted after touch start: ${error.message}. Inspect before retrying`);
+  }
+  return { dispatched: true, trusted: true, ...(verb === 'tap' ? start : { start, end: points.at(-1) }) };
+}
+
+async function runEmulation(connection, verb, args, setBeforeReply) {
+  const request = verb === 'device' ? parseDevice(args) : null;
+  if (request?.list) return { devices: deviceProfiles };
+  const size = request ? null : parseViewport(args);
   const s = requireOwnedSelection(connection);
   const scope = ownedDocumentScope(connection, s);
   scope.parent.url = (await chrome.tabs.get(s.id)).url;
-  const measure = async finish => {
+  const measure = async (func, ...args) => {
     await scope.verify();
     scope.assertCurrent();
     const { documentId, url } = scope.parent;
     const [frame] = await chrome.scripting.executeScript({
       target: { tabId: s.id, documentIds: [documentId] }, world: 'ISOLATED',
-      func: viewportInPage, args: [url, finish],
+      func, args: [url, ...args],
     });
     scope.assertCurrent();
     if (frame?.documentId !== documentId || frame.frameId !== 0 || !frame.result) {
@@ -1179,18 +1215,51 @@ async function runViewport(connection, args, setBeforeReply) {
     }
     return frame.result;
   };
-  await measure(false);
-  scope.assertCurrent();
-  // Resizing the backing surface can leave a hidden tab stuck at the first
-  // override even after clearDeviceMetricsOverride. Change only the layout.
-  await chrome.debugger.sendCommand({ tabId: s.id }, size ? 'Emulation.setDeviceMetricsOverride' : 'Emulation.clearDeviceMetricsOverride',
-    size ? { ...size, deviceScaleFactor: 0, mobile: false, dontSetVisibleSize: true } : {});
-  const measured = await measure(true);
-  if (size && (size.width !== measured.width || size.height !== measured.height)) {
-    throw new Error('Chromium did not apply the requested viewport. Check the layout before retrying.');
+  setBeforeReply?.(scope.verify, scope.assertCurrent);
+  const status = async () => {
+    const measured = await measure(deviceInPage);
+    // Without a viewport meta tag the mobile layout can be wider than the screen.
+    const matches = s.device && measured.userAgent === s.device.userAgent && measured.maxTouchPoints > 0
+      && Math.abs(measured.devicePixelRatio - s.device.devicePixelRatio) < 0.02;
+    return { device: matches ? s.device : null, measured, mobileLayout: !!matches };
+  };
+  if (request?.status) return status();
+  const device = request && !request.reset ? request : null;
+  const send = async (method, params) => {
+    await scope.verify();
+    scope.assertCurrent();
+    return chrome.debugger.sendCommand({ tabId: s.id }, method, params);
+  };
+  await measure(viewportInPage, false);
+  try {
+    if (device || s.device) {
+      await send('Emulation.setUserAgentOverride', { userAgent: device?.userAgent ?? '' });
+      await send('Emulation.setTouchEmulationEnabled', device ? { enabled: true, maxTouchPoints: 5 } : { enabled: false });
+    }
+    // Changing the backing surface can leave hidden tabs stuck after reset.
+    if (device || size) {
+      const { width, height } = device ?? size;
+      await send('Emulation.setDeviceMetricsOverride', {
+        width, height, deviceScaleFactor: device?.devicePixelRatio ?? 0, mobile: !!device, dontSetVisibleSize: true,
+        ...(device && { screenWidth: width, screenHeight: height, screenOrientation: device.landscape
+          ? { type: 'landscapePrimary', angle: 90 } : { type: 'portraitPrimary', angle: 0 } }),
+      });
+    } else await send('Emulation.clearDeviceMetricsOverride', {});
+    const measured = await measure(viewportInPage, true);
+    if (size && (size.width !== measured.width || size.height !== measured.height)) {
+      throw new Error('Chromium did not apply the requested viewport. Check the layout before retrying.');
+    }
+    // Overrides belong to the debugger attachment, not a particular page load.
+    s.device = device;
+    if (!device) return size ?? { reset: true };
+    const result = await status();
+    if (!result.device) throw new Error('Chromium did not apply the requested device');
+    return result;
+  } catch (error) {
+    // Detaching clears partial overrides without sending cleanup to a new document.
+    if (device || s.device) await detach(s);
+    throw error;
   }
-  setBeforeReply(scope.verify, scope.assertCurrent);
-  return size ?? { reset: true };
 }
 
 async function runCapture(connection, args, setBeforeReply) {
@@ -1369,7 +1438,9 @@ async function command(connection, args, setBeforeReply) {
     return Array.from(workspaces, ([sessionId, { name }]) => ({ sessionId, name }));
   }
   if (scoped && verb === 'session-end' && count === 0) {
-    if (session?.workspace === workspace) await detach(session);
+    const selected = session?.workspace === workspace ? session : null;
+    if (selected?.device) await runEmulation(connection, 'device', ['reset']);
+    if (selected) await detach(selected);
     for (const tabId of workspace.tabs) connection.ownedTabs.delete(tabId);
     workspaces.delete(id);
     return { ended: true };
@@ -1392,7 +1463,9 @@ async function command(connection, args, setBeforeReply) {
     const owns = (tabId) => workspace ? workspaces.get(id) === workspace && connection.ownedTabs.has(tabId) && workspace.tabs.has(tabId)
       : connection.ownedTabs.has(tabId) && ![...workspaces.values()].some(({ tabs }) => tabs.has(tabId));
     return manageOwnedTab(chrome, verb, args.slice(1), owns, assertBridge, async (tabId) => {
-      if (session?.id === tabId) await detach(session);
+      if (session?.id !== tabId) return;
+      if (session.device && webUrl(b).origin === session.origin) return;
+      await detach(session);
     });
   }
   if (verb === 'open' && count === 1) {
@@ -1480,7 +1553,8 @@ async function command(connection, args, setBeforeReply) {
     if (session?.workspace === workspace) await detach(session);
     return { tab: null };
   }
-  if (session && session.workspace !== workspace && (scoped || !browserWideCommands.has(verb))) {
+  const listingDevices = verb === 'device' && count === 1 && a === 'list';
+  if (!listingDevices && session && session.workspace !== workspace && (scoped || !browserWideCommands.has(verb))) {
     throw new Error('Select a tab for this VABU session with use TAB_ID');
   }
   if (verb === 'frame-list' || verb === 'frame-read' || isFrameInspection(verb, args.slice(1))) {
@@ -1489,7 +1563,8 @@ async function command(connection, args, setBeforeReply) {
   if (verb === 'eval') return runEval(connection, args.slice(1), setBeforeReply);
   if (verb === 'console' || verb === 'js') return runDebug(connection, verb, args.slice(1), setBeforeReply);
   if (verb === 'screenshot') return runCapture(connection, args.slice(1), setBeforeReply);
-  if (verb === 'viewport') return runViewport(connection, args.slice(1), setBeforeReply);
+  if (verb === 'viewport' || verb === 'device') return runEmulation(connection, verb, args.slice(1), setBeforeReply);
+  if (verb === 'tap' || verb === 'swipe') return runGesture(connection, verb, args.slice(1));
   if (verb === 'get' && a === 'styles') return runStyles(connection, args.slice(2), setBeforeReply);
   if (verb === 'inspect-dialog') return runDialog(connection, args.slice(1), setBeforeReply);
   if (verb === 'title' || Object.hasOwn(adapterCommands, verb)) return runAdapter(connection, verb, args.slice(1));

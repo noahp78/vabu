@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { readFile } from 'node:fs/promises';
+import { deviceProfiles, parseDevice, gesturePoints } from '../extension/shared/viewport.mjs';
 import { navigationEvents } from '../extension/firefox/frame-read.mjs';
 
 const event = () => {
@@ -22,6 +23,12 @@ test('Firefox binds frame reads and screenshots to the owned, selected document 
   const injected = [];
   let ownedSelection = true, matched, wrongProfile = false, viewport, captureCalls = 0, onCapture, onProbe, badJpeg = false;
   let active = false, activeTabId = 2, feedbackToken;
+  let userAgent, devicePixelRatio, screenArea, screenOrientation, touch, afterUA, afterInput, ignoreScale = false;
+  const inputs = [];
+  const measured = () => ({ ...(viewport ?? { width: 900, height: 600 }), userAgent: userAgent ?? 'Firefox',
+    screenWidth: screenArea?.width ?? 1920, screenHeight: screenArea?.height ?? 1080,
+    orientation: screenOrientation?.type ?? 'landscape-primary',
+    devicePixelRatio: devicePixelRatio ?? 1, maxTouchPoints: 0, coarsePointer: false, hover: true });
   const styleRef = `@i${crypto.randomUUID()}:1`;
   let selectionKey, rootGranted = true, styleCalls = 0, afterStyle;
   let evalCalls = 0, afterEval, afterTiming, onGroupQuery;
@@ -45,9 +52,27 @@ test('Firefox binds frame reads and screenshots to the owned, selected document 
           } else if (method === 'probeContext') {
             matched = !wrongProfile && params.context === 'owned' && params.nonce;
             result = true;
+          } else if (method === 'emulation.setUserAgentOverride') {
+            assert.deepEqual(params.contexts, ['owned']);
+            userAgent = params.userAgent;
+            afterUA?.();
+            result = {};
+          } else if (method === 'emulation.setScreenSettingsOverride') {
+            assert.deepEqual(params.contexts, ['owned']);
+            screenArea = params.screenArea;
+            result = {};
+          } else if (method === 'emulation.setScreenOrientationOverride') {
+            assert.deepEqual(params.contexts, ['owned']);
+            screenOrientation = params.screenOrientation;
+            result = {};
           } else {
             assert.equal(params.context, 'owned');
-            if (method === 'browsingContext.setViewport') {
+            if (method === 'input.performActions') {
+              inputs.push(params.actions);
+              afterInput?.();
+              result = {};
+            } else if (method === 'browsingContext.setViewport') {
+              if ('devicePixelRatio' in params && !ignoreScale) devicePixelRatio = params.devicePixelRatio;
               viewport = params.viewport;
               result = { unconfirmed: true };
             } else {
@@ -101,7 +126,12 @@ test('Firefox binds frame reads and screenshots to the owned, selected document 
         assert.deepEqual(details, { name: 'vabu-selected-document', ...(legacy || !ownedSelection ? { frameId: 0 } : { documentId: top.documentId }) });
         return { onMessage: event(), onDisconnect: event(), disconnect() {}, postMessage({ id, op, args }) {
           if (op === 'init') selectionKey = args[2];
-          const value = op === 'viewportSize' ? viewport ?? { width: 900, height: 600 } : op === 'checkContext' ? args[0] === matched : op === 'inspect' ? { count: 1, items: [{ ref: styleRef }] } : undefined;
+          if (op === 'touchPreview') touch = args;
+          if (op === 'touchCommit') assert.equal(args[0], touch[0]);
+          const value = op === 'device' ? measured()
+            : op === 'touchCommit' ? touch[1].map(point => point.ref ? { x: 12, y: 34 } : point)
+            : op === 'viewportSize' ? viewport ?? { width: 900, height: 600 }
+            : op === 'checkContext' ? args[0] === matched : op === 'inspect' ? { count: 1, items: [{ ref: styleRef }] } : undefined;
           this.onMessage.fire({ id, result: { ok: true, value } });
         } };
       },
@@ -179,8 +209,11 @@ test('Firefox binds frame reads and screenshots to the owned, selected document 
       assert.match(reply.error, pattern);
       assert.equal(reply.value, undefined);
     }
+    assert.deepEqual(await run('device', 'list'), { devices: deviceProfiles });
     ownedSelection = false;
     await run('use', '1');
+    await reject(/opened by VABU/, 'device', 'status');
+    await reject(/opened by VABU/, 'tap', '1', '2');
     ownedSelection = true;
     assert.equal(await run('url'), top.url);
     assert.deepEqual(await run('tab-info'), { tab: 1, origin: 'https://parent.example', window: 1, active: false });
@@ -430,12 +463,75 @@ test('Firefox binds frame reads and screenshots to the owned, selected document 
     await reject(/Select a tab for this VABU session/, 'screenshot');
     wrongProfile = true;
     await reject(/Cannot match/, ...capture);
+    await reject(/Cannot match/, ...scoped, 'device', 'iphone-15');
+    await reject(/Cannot match/, ...scoped, 'swipe', 'up');
+    assert.equal(userAgent, undefined);
+    assert.equal(inputs.length, 0);
     assert.equal(captureCalls, 0);
     wrongProfile = false;
     assert.deepEqual(await run(...scoped, 'viewport', '390', '844'), { width: 390, height: 844 });
     assert.deepEqual(viewport, { width: 390, height: 844 });
     assert.deepEqual(await run(...scoped, 'viewport', 'reset'), { reset: true });
     assert.equal(viewport, null);
+
+    const device = (...terms) => run(...scoped, 'device', ...terms);
+    const profile = parseDevice(['iphone-15', '--landscape']);
+    const applied = await device('iphone-15', '--landscape');
+    assert.deepEqual(viewport, { width: profile.width, height: profile.height });
+    assert.equal(userAgent, profile.userAgent);
+    assert.equal(devicePixelRatio, profile.devicePixelRatio);
+    assert.deepEqual(screenArea, viewport);
+    assert.deepEqual(screenOrientation, { natural: 'portrait', type: 'landscape-primary' });
+    assert.deepEqual(applied, { device: profile, measured: measured(), mobileLayout: false });
+    nav.onBeforeNavigate.fire({ tabId: 2, frameId: 0 });
+    await reject(/opened by VABU/, ...scoped, 'device', 'status');
+    await reject(/device reset/, ...scoped, 'session-end');
+    await reselect();
+    assert.deepEqual(await device('status'), applied);
+    await run(...scoped, 'viewport', '400', '500');
+    assert.equal(userAgent, null);
+    assert.equal(devicePixelRatio, null);
+    assert.equal(screenArea, null);
+    assert.equal(screenOrientation, null);
+    assert.equal((await device('status')).device, null);
+    await device('pixel-8');
+    assert.deepEqual(screenOrientation, { natural: 'portrait', type: 'portrait-primary' });
+    screenOrientation.type = 'landscape-primary';
+    assert.equal((await device('status')).device, null);
+    assert.deepEqual(await device('reset'), { reset: true });
+    assert.equal(viewport, null);
+    assert.equal(userAgent, null);
+    assert.equal(devicePixelRatio, null);
+    assert.equal(screenArea, null);
+    assert.equal(screenOrientation, null);
+    ignoreScale = true;
+    await reject(/did not confirm/, ...scoped, 'device', 'pixel-8');
+    ignoreScale = false;
+    await device('reset');
+    afterUA = () => browser.permissions.onRemoved.fire({ origins: ['https://parent.example/*'] });
+    await reject(/Cannot verify/, ...scoped, 'device', 'iphone-15');
+    assert.equal(viewport, null);
+    assert.equal(screenArea, null);
+    afterUA = undefined;
+    await reselect();
+    await run(...scoped, 'viewport', 'reset');
+    assert.equal(userAgent, null);
+
+    await reject(/outside the viewport/, ...scoped, 'tap', '900', '0');
+    assert.deepEqual(await run(...scoped, 'tap', '@r1'), { dispatched: true, trusted: true, x: 12, y: 34 });
+    assert.deepEqual(inputs, [[{ type: 'pointer', id: 'touch', parameters: { pointerType: 'touch' }, actions: [
+      { type: 'pointerMove', x: 12, y: 34, duration: 0 }, { type: 'pointerDown', button: 0 }, { type: 'pointerUp', button: 0 },
+    ] }]]);
+    const points = gesturePoints({ direction: 'left', x: 500, y: 123 }, 900, 600);
+    assert.deepEqual(await run(...scoped, 'swipe', 'left', '500', '123'),
+      { dispatched: true, trusted: true, start: points[0], end: points.at(-1) });
+    const moves = inputs[1][0].actions.filter(action => action.type === 'pointerMove');
+    assert.deepEqual(moves.map(({ x, y }) => ({ x, y })), points);
+    afterInput = () => nav.onBeforeNavigate.fire({ tabId: 2, frameId: 0 });
+    await reject(/indeterminate/, ...scoped, 'tap', '10', '20');
+    assert.equal(inputs.length, 3);
+    afterInput = undefined;
+    await reselect();
     assert.equal(await run(...capture), '/9j/2Q==');
     const options = JSON.stringify({ format: 'png', ifChanged: true });
     assert.deepEqual(await run(...capture, options), { format: 'png', changedRatio: 1, data: 'iVBORw0KGgo=' });
