@@ -243,6 +243,38 @@ test('08: the isolated operation refuses mismatched and opaque origins', async (
   await assert.rejects(call('query', [button], ctx), /not authorized/);
 });
 
+test('explicit main-document click only dispatches on the verified plain button', () => {
+  const events = [];
+  const window = {};
+  window.top = window;
+  const span = { closest: () => null, matches: () => false };
+  const document = { elementFromPoint: () => span };
+  class HTMLButtonElement {}
+  const control = Object.assign(new HTMLButtonElement(), {
+    type: 'button', isConnected: true, ownerDocument: document, getRootNode: () => document,
+    checkVisibility: () => true, matches: () => false, closest: () => null, hasAttribute: () => false,
+    getBoundingClientRect: () => ({ left: 0, top: 0, right: 80, bottom: 30 }),
+    contains: node => node === span, dispatchEvent: event => events.push(event),
+  });
+  const href = new URL(origin).href;
+  const generation = crypto.randomUUID();
+  const run = () => runInNewContext(`(${inspectionPage})(origin, 'scope', 'button-click', ref, null, href)`, {
+    window, document, HTMLButtonElement, MouseEvent: Event, location: new URL(href), origin, href,
+    innerWidth: 100, innerHeight: 100, ref: `@i${generation}:1`,
+    vabuInspectionState: { key: 'scope', href, generation, refs: [control] },
+  });
+  assert.equal(run().value.trusted, false);
+  assert.equal(events[0].type, 'click');
+  control.type = 'submit';
+  assert.match(run().error, /plain button/);
+  control.type = 'button';
+  document.elementFromPoint = () => null;
+  assert.match(run().error, /covered/);
+  control.isConnected = false;
+  assert.match(run().error, /Stale/);
+  assert.equal(events.length, 1);
+});
+
 test('verified iframe click requires the live ref, visible owner and hit in both documents', () => {
   const events = [];
   const rect = { left: 0, top: 0, right: 30, bottom: 30 };

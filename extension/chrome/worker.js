@@ -2,7 +2,7 @@ import { hasHostAccess, webUrl } from '../shared/domains.js';
 import { isToolbarPopup, setBridgeIcon } from '../shared/toolbar.mjs';
 import { defaultSocketNames, socketNameError, validSocketName } from '../shared/socket-name.mjs';
 import { commands as interaction, interactionInPage } from '../shared/interaction.mjs';
-import { commands as inspection, inspectionPage, isFrameInspection, runListedFrameInspection, getStyles } from '../shared/inspection.mjs';
+import { commands as inspection, inspectionPage, isFrameInspection, runListedFrameInspection, inspectReference } from '../shared/inspection.mjs';
 import { commands as integrations, inPageIntegration } from './integrations.mjs';
 import { commands as sessions, browserWideCommands, createSessionState } from './sessions.mjs';
 
@@ -1067,15 +1067,15 @@ function runEval(connection, terms, setBeforeReply) {
   return evalApproval.run(s, terms, () => groupedDocumentScope(connection, s), setBeforeReply);
 }
 
-async function runStyles(connection, terms, setBeforeReply) {
+async function runInspectionRef(connection, operation, terms, setBeforeReply) {
   const s = session;
   const scope = await groupedDocumentScope(connection, s);
   const { id, documentId, origin, href } = scope;
   const key = mainInspectionKey(s);
-  return getStyles(terms, { ...scope, run: async (operation, ref) => {
+  return inspectReference(operation, terms, { ...scope, run: async (op, ref) => {
     const results = await chrome.scripting.executeScript({
       target: { tabId: id, documentIds: [documentId] }, world: 'ISOLATED', func: inspectionPage,
-      args: [origin, key, operation, ref, null, href],
+      args: [origin, key, op, ref, null, href],
     });
     if (results?.length !== 1 || results[0].documentId !== documentId || results[0].frameId !== 0 || results[0].error !== undefined) {
       throw new Error('Selected document changed');
@@ -1565,7 +1565,8 @@ async function command(connection, args, setBeforeReply) {
   if (verb === 'screenshot') return runCapture(connection, args.slice(1), setBeforeReply);
   if (verb === 'viewport' || verb === 'device') return runEmulation(connection, verb, args.slice(1), setBeforeReply);
   if (verb === 'tap' || verb === 'swipe') return runGesture(connection, verb, args.slice(1));
-  if (verb === 'get' && a === 'styles') return runStyles(connection, args.slice(2), setBeforeReply);
+  if (verb === 'get' && a === 'styles') return runInspectionRef(connection, 'styles', args.slice(2), setBeforeReply);
+  if (verb === 'inspect-click') return runInspectionRef(connection, 'button-click', args.slice(1), setBeforeReply);
   if (verb === 'inspect-dialog') return runDialog(connection, args.slice(1), setBeforeReply);
   if (verb === 'title' || Object.hasOwn(adapterCommands, verb)) return runAdapter(connection, verb, args.slice(1));
   const s = session;
