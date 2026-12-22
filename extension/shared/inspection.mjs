@@ -388,10 +388,14 @@ export function inspectionPage(origin, key, operation, spec, frameScope, expecte
       const hit = document.elementFromPoint(x, y);
       if (!hit || !el.contains(hit) || !safe(hit) || !enabled(hit)) throw new Error('Frame control is covered or unavailable');
       if (operation === 'button-click') {
-        if (frameScope || window !== window.top || location.href !== expectedHref
-          || el.getRootNode() !== document || !(el instanceof HTMLButtonElement) || el.type !== 'button' || el.closest('a,label')
-          || el.hasAttribute('commandfor') || el.hasAttribute('popovertarget')) {
-          throw new Error('Expected a plain button[type=button] in the selected document');
+        const plainButton = el instanceof HTMLButtonElement && (el.type === 'button'
+          || (!el.hasAttribute('type') && !el.form));
+        const customButton = el.namespaceURI === 'http://www.w3.org/1999/xhtml'
+          && ['div', 'span'].includes(el.localName) && role(el) === 'button';
+        if (frameScope || window !== window.top || location.href !== expectedHref || el.getRootNode() !== document
+          || (!plainButton && !customButton) || el.closest('a,area,label,summary')
+          || (customButton && el.closest('button')) || el.hasAttribute('commandfor') || el.hasAttribute('popovertarget')) {
+          throw new Error('Expected a plain button or div/span with role=button in the selected document');
         }
         // Target the verified button itself, never a nested control or shadow host.
         el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, composed: true, clientX: x, clientY: y, detail: 1 }));

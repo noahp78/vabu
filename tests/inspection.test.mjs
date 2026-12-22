@@ -250,29 +250,44 @@ test('explicit main-document click only dispatches on the verified plain button'
   const span = { closest: () => null, matches: () => false };
   const document = { elementFromPoint: () => span };
   class HTMLButtonElement {}
-  const control = Object.assign(new HTMLButtonElement(), {
+  const attrs = new Map([['type', 'button']]);
+  const props = {
     type: 'button', isConnected: true, ownerDocument: document, getRootNode: () => document,
-    checkVisibility: () => true, matches: () => false, closest: () => null, hasAttribute: () => false,
+    checkVisibility: () => true, matches: () => false, closest: () => null, hasAttribute: key => attrs.has(key),
+    getAttribute: key => attrs.get(key) ?? null,
     getBoundingClientRect: () => ({ left: 0, top: 0, right: 80, bottom: 30 }),
     contains: node => node === span, dispatchEvent: event => events.push(event),
-  });
+  };
+  const control = Object.assign(new HTMLButtonElement(), props);
+  const card = { ...props, localName: 'div', namespaceURI: 'http://www.w3.org/1999/xhtml' };
   const href = new URL(origin).href;
   const generation = crypto.randomUUID();
-  const run = () => runInNewContext(`(${inspectionPage})(origin, 'scope', 'button-click', ref, null, href)`, {
+  const run = (target = control) => runInNewContext(`(${inspectionPage})(origin, 'scope', 'button-click', ref, null, href)`, {
     window, document, HTMLButtonElement, MouseEvent: Event, location: new URL(href), origin, href,
     innerWidth: 100, innerHeight: 100, ref: `@i${generation}:1`,
-    vabuInspectionState: { key: 'scope', href, generation, refs: [control] },
+    vabuInspectionState: { key: 'scope', href, generation, refs: [target] },
   });
   assert.equal(run().value.trusted, false);
   assert.equal(events[0].type, 'click');
   control.type = 'submit';
   assert.match(run().error, /plain button/);
-  control.type = 'button';
+  attrs.delete('type');
+  assert.equal(run().value.trusted, false);
+  control.form = {};
+  assert.match(run().error, /plain button/);
+  assert.match(run(card).error, /plain button/);
+  attrs.set('role', 'button');
+  assert.equal(run(card).value.trusted, false);
+  attrs.set('popovertarget', 'menu');
+  assert.match(run(card).error, /plain button/);
+  attrs.delete('popovertarget');
+  card.closest = selector => selector === 'button' ? control : null;
+  assert.match(run(card).error, /plain button/);
   document.elementFromPoint = () => null;
   assert.match(run().error, /covered/);
   control.isConnected = false;
   assert.match(run().error, /Stale/);
-  assert.equal(events.length, 1);
+  assert.equal(events.length, 3);
 });
 
 test('verified iframe click requires the live ref, visible owner and hit in both documents', () => {
